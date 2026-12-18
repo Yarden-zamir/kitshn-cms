@@ -1,6 +1,7 @@
 // Field editors for the Content Studio and the inline popover. Each renderer reads its value through ctx.get and
 // writes through ctx.set; composite fields redraw only themselves, so typing never loses focus.
 
+import { isHeicFile, isImageFile } from "./client.js";
 import { autosize, btn, confirmDialog, h, pickFiles, uiIcon } from "./dom.js";
 import { cloneJson, getByPath, isPlainObject, joinPath } from "./path.js";
 import { defaultItemFor, fieldLabel, itemLabel, labelOf, localesOf, validateValue } from "./schema.js";
@@ -210,6 +211,14 @@ function renderParagraphs(ctx, field, path) {
 
 const imageValue = (v) => (typeof v === "string" ? { src: v, alt: "" } : isPlainObject(v) ? v : { src: "", alt: "" });
 
+// Browsers leave HEIC/HEIF photos with an unknown type on most systems, so the picker names those extensions.
+const IMAGE_ACCEPT = "image/*,.heic,.heif";
+
+function uploadErrorMessage(ctx, error, file) {
+  if (error?.code === "unsupported_image") return ctx.t("unsupportedPhoto", { name: file?.name || "image" });
+  return error?.message ?? String(error);
+}
+
 function uploadStatus(ctx) {
   const bar = h("div", { class: "kcms-progress", hidden: true, role: "status" },
     h("div", { class: "kcms-progress-track" }, h("div", { class: "kcms-progress-fill" })),
@@ -259,7 +268,7 @@ function renderImage(ctx, field, path) {
         v.src ? h("img", { src: v.src, alt: "", loading: "lazy", decoding: "async" }) : h("div", { class: "kcms-image-empty" }, uiIcon("image", 28), h("span", { text: ctx.t("noPhoto") }))),
       h("div", { class: "kcms-image-controls" },
         btn(v.src ? ctx.t("replacePhoto") : ctx.t("uploadPhoto"), async () => {
-          const [file] = await pickFiles({ accept: "image/*" });
+          const [file] = await pickFiles({ accept: IMAGE_ACCEPT });
           if (!file) return;
           status.show(0, 1);
           try {
@@ -268,7 +277,7 @@ function renderImage(ctx, field, path) {
             write({ ...cur, src: up.src, width: up.width ?? undefined, height: up.height ?? undefined, uploadId: up.id });
             status.hide();
           } catch (error) {
-            status.error(error?.message ?? String(error));
+            status.error(uploadErrorMessage(ctx, error, file));
           }
         }, { icon: "upload", variant: "primary" }),
         status.el,
@@ -299,7 +308,8 @@ function renderGallery(ctx, field, path) {
     write(next);
   };
   async function uploadMany(files) {
-    const images = files.filter((f) => f.type.startsWith("image/"));
+    const images = [];
+    for (const f of files) if (isImageFile(f) || (await isHeicFile(f))) images.push(f);
     for (let i = 0; i < images.length; i++) {
       status.show(i, images.length);
       try {
@@ -308,7 +318,7 @@ function renderGallery(ctx, field, path) {
         if (captions) item.caption = "";
         write([...list(), item]);
       } catch (error) {
-        status.error(error?.message ?? String(error));
+        status.error(uploadErrorMessage(ctx, error, images[i]));
         return;
       }
     }
@@ -370,7 +380,7 @@ function renderGallery(ctx, field, path) {
       { class: "kcms-dropzone" },
       uiIcon("upload", 22),
       h("span", { text: ctx.t("dropPhotos") }),
-      btn(ctx.t("chooseFiles"), async () => uploadMany(await pickFiles({ accept: "image/*", multiple: true })), { variant: "ghost" }),
+      btn(ctx.t("chooseFiles"), async () => uploadMany(await pickFiles({ accept: IMAGE_ACCEPT, multiple: true })), { variant: "ghost" }),
     );
     drop.addEventListener("dragover", (e) => {
       if (dragFrom !== null) return;

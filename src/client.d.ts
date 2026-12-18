@@ -152,7 +152,7 @@ export interface KitshnSdk {
   [extra: string]: unknown;
 }
 
-export type CmsErrorCode = "unavailable" | "conflict" | "rate_limited" | "auth" | "too_large" | "invalid" | "http";
+export type CmsErrorCode = "unavailable" | "conflict" | "rate_limited" | "auth" | "too_large" | "invalid" | "unsupported_image" | "http";
 
 export declare class CmsError extends Error {
   constructor(
@@ -206,6 +206,14 @@ export declare function fitWithin(
   height: number,
   maxDim: number,
 ): { width: number; height: number };
+/** True when the file is an image by MIME type or, when the type is empty, by its extension (including `.heic`). */
+export declare function isImageFile(file: (Blob & { readonly name?: string }) | null | undefined): boolean;
+/** True for HEIC/HEIF by MIME type, by `.heic`/`.heif`/`.hif` extension or by the `ftyp` brand in its first bytes. */
+export declare function isHeicFile(file: (Blob & { readonly name?: string }) | null | undefined): Promise<boolean>;
+/**
+ * Resizes and re-encodes an image to WebP or JPEG. Converts HEIC/HEIF with a lazily loaded decoder when the browser
+ * cannot. Rejects with CmsError `unsupported_image` when a non-web format cannot be converted.
+ */
 export declare function prepareImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<PreparedImage>;
 export declare function uploadImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<UploadedImage>;
 export declare function deleteUpload(id: string): Promise<void>;

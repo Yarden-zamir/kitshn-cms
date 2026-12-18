@@ -1,7 +1,10 @@
 // Compile-only checks: the package resolves through its own exports map and the declarations fit together.
 import {
   checkPendingSubmission,
+  CmsError,
   getMe,
+  isHeicFile,
+  isImageFile,
   kvGet,
   kvSet,
   submitCollectionRow,
@@ -95,6 +98,10 @@ async function main(): Promise<void> {
   }
   const file = new File([], "a.jpg", { type: "image/jpeg" });
   const up = await uploadImage(file, { maxDim: 1200 });
+  const heic: boolean = isImageFile(file) && (await isHeicFile(file));
+  void heic;
+  const unsupported = new CmsError("x", { code: "unsupported_image" });
+  void unsupported;
   const src: string = up.src;
   void src;
   const loaded = await loadCmsStore(asCms, { allSections: true });

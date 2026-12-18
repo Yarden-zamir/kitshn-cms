@@ -6,7 +6,10 @@ const SDK_URL = "/_kitshn/sdk.js";
 /** @type {Promise<any> | null} */
 let sdkPromise = null;
 
-/** Errors raised by this module. `code` is "unavailable", "conflict", "rate_limited", "auth", "too_large" or "http". */
+/**
+ * Errors raised by this module. `code` is "unavailable", "conflict", "rate_limited", "auth", "too_large",
+ * "invalid", "unsupported_image" or "http".
+ */
 export class CmsError extends Error {
   constructor(message, options = {}) {
     super(message);
@@ -228,7 +231,152 @@ export function subscribeCollection(name, cb) {
 
 const PASSTHROUGH_TYPES = new Set(["image/gif", "image/svg+xml"]);
 const WEB_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
+const HEIC_TYPES = new Set(["image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence"]);
+// ISO BMFF `ftyp` brands of HEIC/HEIF stills and sequences. AVIF shares `mif1`/`msf1`, so its own brands win.
+const HEIC_BRANDS = new Set(["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1"]);
+const AVIF_BRANDS = new Set(["avif", "avis"]);
+const EXTENSION_TYPES = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  jfif: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  avif: "image/avif",
+  gif: "image/gif",
+  svg: "image/svg+xml",
+  heic: "image/heic",
+  heif: "image/heif",
+  hif: "image/heif",
+  bmp: "image/bmp",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  dng: "image/x-adobe-dng",
+  cr2: "image/x-canon-cr2",
+  nef: "image/x-nikon-nef",
+  arw: "image/x-sony-arw",
+};
 const SMALL_ENOUGH = 400 * 1024;
+
+const extensionOf = (file) => /\.([^./\\]+)$/.exec(String(file?.name ?? ""))?.[1]?.toLowerCase() ?? "";
+const typeFromName = (file) => EXTENSION_TYPES[extensionOf(file)] ?? "";
+
+/** True when the file says it is an image by MIME type or, when the browser left the type empty, by extension. */
+export function isImageFile(file) {
+  if (!file) return false;
+  const type = String(file.type || "").toLowerCase();
+  return type.startsWith("image/") || typeFromName(file) !== "";
+}
+
+async function hasHeicBrand(file) {
+  try {
+    const head = typeof file.slice === "function" ? file.slice(0, 32) : file;
+    if (typeof head?.arrayBuffer !== "function") return false;
+    const bytes = new Uint8Array(await head.arrayBuffer()).subarray(0, 32);
+    const ascii = (from) => String.fromCharCode(...bytes.subarray(from, from + 4));
+    if (bytes.length < 12 || ascii(4) !== "ftyp") return false;
+    const size = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+    const end = Math.min(bytes.length, size >= 16 ? size : 16);
+    const brands = [ascii(8)];
+    for (let at = 16; at + 4 <= end; at += 4) brands.push(ascii(at));
+    if (brands.some((b) => AVIF_BRANDS.has(b))) return false;
+    return brands.some((b) => HEIC_BRANDS.has(b));
+  } catch {
+    return false;
+  }
+}
+
+/** True for HEIC/HEIF by MIME type, by `.heic`/`.heif`/`.hif` extension or by the `ftyp` brand in its first bytes. */
+export async function isHeicFile(file) {
+  if (!file) return false;
+  const type = String(file.type || "").toLowerCase();
+  if (HEIC_TYPES.has(type)) return true;
+  if (HEIC_TYPES.has(typeFromName(file))) return true;
+  return hasHeicBrand(file);
+}
+
+/** @type {Promise<any> | null} */
+let libheifPromise = null;
+
+// Loads the libheif WASM decoder on first use only, so visitors and ordinary uploads never download it.
+function loadLibheif() {
+  if (!libheifPromise) {
+    libheifPromise = import("libheif-js/libheif-wasm/libheif-bundle.mjs")
+      .then(async (m) => {
+        const mod = m.default ?? m;
+        return typeof mod === "function" ? await mod() : mod;
+      })
+      .catch((error) => {
+        libheifPromise = null;
+        throw error;
+      });
+  }
+  return libheifPromise;
+}
+
+// Decodes HEIC/HEIF with libheif for browsers that cannot (Chrome, Firefox, Android). Returns a source already
+// scaled to fit maxDim when the browser can resize while creating a bitmap.
+async function decodeHeic(file, maxDim) {
+  let libheif;
+  try {
+    libheif = await loadLibheif();
+  } catch {
+    return null;
+  }
+  let images = [];
+  try {
+    images = new libheif.HeifDecoder().decode(new Uint8Array(await file.arrayBuffer()));
+    const image = images[0];
+    if (!image) return null;
+    const width = image.get_width();
+    const height = image.get_height();
+    if (!width || !height) return null;
+    const data = new Uint8ClampedArray(width * height * 4);
+    const ok = await new Promise((resolve) => image.display({ data, width, height }, (out) => resolve(Boolean(out))));
+    if (!ok) return null;
+    const target = fitWithin(width, height, maxDim);
+    if (typeof createImageBitmap === "function" && typeof ImageData === "function") {
+      try {
+        const bmp = await createImageBitmap(new ImageData(data, width, height), {
+          resizeWidth: target.width,
+          resizeHeight: target.height,
+          resizeQuality: "high",
+        });
+        return { source: bmp, width, height, close: () => bmp.close?.() };
+      } catch {
+        // Fall back to a full-size canvas below.
+      }
+    }
+    const tmp = makeCanvas(width, height);
+    const tctx = tmp && tmp.getContext("2d");
+    if (!tctx || typeof ImageData !== "function") return null;
+    tctx.putImageData(new ImageData(data, width, height), 0, 0);
+    return {
+      source: tmp,
+      width,
+      height,
+      close: () => {
+        tmp.width = 0;
+        tmp.height = 0;
+      },
+    };
+  } catch {
+    return null;
+  } finally {
+    for (const image of images) {
+      try {
+        image.free?.();
+      } catch {
+        // Already released.
+      }
+    }
+  }
+}
+
+const unsupportedImage = (file) =>
+  new CmsError(
+    `${file?.name ? `"${file.name}"` : "This image"} is in a format this browser cannot convert for the web. Save it as JPEG, PNG or WebP and upload it again.`,
+    { code: "unsupported_image" },
+  );
 
 /** Scales width × height to fit inside maxDim, keeping the aspect ratio. Never enlarges. */
 export function fitWithin(width, height, maxDim) {
@@ -303,24 +451,35 @@ function renamed(name, type) {
 
 /**
  * Resizes and re-encodes an image in the browser: WebP when the browser can encode it, JPEG otherwise. Keeps the
- * original when it is already small, cannot be decoded, is animated (GIF) or vector (SVG).
+ * original when it is already a small web format, is animated (GIF) or vector (SVG). Converts HEIC/HEIF with a
+ * lazily loaded libheif decoder when the browser cannot decode it. Throws CmsError `unsupported_image` instead of
+ * returning a file browsers cannot show.
  */
 export async function prepareImage(file, opts = {}) {
   const maxDim = opts.maxDim ?? 1600;
   const quality = opts.quality ?? 0.84;
-  const type = file.type || "";
+  const declared = String(file.type || "").toLowerCase();
+  const heic = await isHeicFile(file);
+  const type = heic && !HEIC_TYPES.has(declared) ? "image/heic" : declared || typeFromName(file);
   const original = { file, width: null, height: null, processed: false };
   if (!type.startsWith("image/") || PASSTHROUGH_TYPES.has(type)) return original;
-  const decoded = await decodeImage(file);
-  if (!decoded) return original;
+  const web = WEB_TYPES.has(type);
+  const decoded = (await decodeImage(file)) ?? (heic ? await decodeHeic(file, maxDim) : null);
+  if (!decoded) {
+    if (web) return original;
+    throw unsupportedImage(file);
+  }
   try {
     const target = fitWithin(decoded.width, decoded.height, maxDim);
     const resized = target.width !== decoded.width || target.height !== decoded.height;
-    if (!resized && file.size <= SMALL_ENOUGH && WEB_TYPES.has(type))
+    if (!resized && file.size <= SMALL_ENOUGH && web)
       return { file, width: decoded.width, height: decoded.height, processed: false };
     const canvas = makeCanvas(target.width, target.height);
     const ctx = canvas && canvas.getContext("2d");
-    if (!ctx) return { file, width: decoded.width, height: decoded.height, processed: false };
+    if (!ctx) {
+      if (web) return { file, width: decoded.width, height: decoded.height, processed: false };
+      throw unsupportedImage(file);
+    }
     const format = (await supportsWebp()) ? "image/webp" : "image/jpeg";
     ctx.imageSmoothingQuality = "high";
     // JPEG has no alpha, so paint white under transparent pixels.
@@ -330,8 +489,11 @@ export async function prepareImage(file, opts = {}) {
     }
     ctx.drawImage(decoded.source, 0, 0, target.width, target.height);
     const blob = await canvasToBlob(canvas, format, quality);
-    if (!blob || (!resized && blob.size >= file.size))
-      return { file, width: decoded.width, height: decoded.height, processed: false };
+    // Only a file browsers already show may stay as it is.
+    if (!blob || (!resized && web && blob.size >= file.size)) {
+      if (web) return { file, width: decoded.width, height: decoded.height, processed: false };
+      throw unsupportedImage(file);
+    }
     const name = renamed(file.name, blob.type);
     const out = typeof File === "function" ? new File([blob], name, { type: blob.type }) : Object.assign(blob, { name });
     return { file: out, width: target.width, height: target.height, processed: true };

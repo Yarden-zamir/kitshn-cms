@@ -1,7 +1,7 @@
 {
   "name": "kitshn-cms",
   "version": "1.0.0",
-  "description": "Zero-dependency schema-driven CMS, live content hydrator, owner inbox and shared widgets for kitshn Active Sites.",
+  "description": "Schema-driven CMS, live content hydrator, owner inbox and shared widgets for kitshn Active Sites.",
   "license": "MIT",
   "author": "Yarden Zamir",
   "repository": {
@@ -69,7 +69,9 @@
     "check": "npm run typecheck && npm test",
     "demo": "node examples/serve.mjs"
   },
-  "dependencies": {},
+  "dependencies": {
+    "libheif-js": "^1.23.7"
+  },
   "devDependencies": {
     "typescript": "^7.1.2"
   }

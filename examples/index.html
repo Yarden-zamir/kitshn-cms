@@ -11,6 +11,8 @@
       }
     </script>
     <link rel="stylesheet" href="/src/styles.css" />
+    <!-- Unbundled demo only: bundlers (Vite, Astro) resolve the lazily loaded HEIC decoder themselves. -->
+    <script type="importmap">{ "imports": { "libheif-js/": "/node_modules/libheif-js/" } }</script>
     <style>
       :root { --cms-accent: #2f6f5e; --cms-accent-2: #c8794a; }
       body { margin: 0; font: 17px/1.6 Georgia, "Times New Roman", serif; color: #2b2622; background: #fbf8f2; }

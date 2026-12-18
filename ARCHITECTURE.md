@@ -1,12 +1,12 @@
 # kitshn-cms — Shared Core System & Full-Featured Content Editor for kitshn Active Sites
 
-A lightweight, zero-dependency, schema-driven CMS core and interactive site runtime designed for static sites (Astro, Vite, plain HTML) deployed as **kitshn v3 Active Sites** (`place-edge` Cloudflare R2 + `SiteDO` SQLite).
+A lightweight, schema-driven CMS core and interactive site runtime designed for static sites (Astro, Vite, plain HTML) deployed as **kitshn v3 Active Sites** (`place-edge` Cloudflare R2 + `SiteDO` SQLite).
 
 ## Goals
 
-- **Zero external runtime dependencies**: Pure modern ESM JavaScript (`.js`) with complete hand-authored TypeScript declarations (`.d.ts`) so consumer repos can install directly via `"kitshn-cms": "github:Yarden-zamir/kitshn-cms#<sha>"` and run `npm ci && npm run build` with zero post-install build step.
+- **One lazily loaded runtime dependency**: `libheif-js` converts HEIC photos in browsers that cannot decode them. `client.js` imports it dynamically, so visitors and other uploads never load it. Everything else is pure modern ESM JavaScript (`.js`) with complete hand-authored TypeScript declarations (`.d.ts`) so consumer repos can install directly via `"kitshn-cms": "github:Yarden-zamir/kitshn-cms#<sha>"` and run `npm ci && npm run build` with zero post-install build step.
 - **Same core system across every site**:
-  1. `kitshn-cms/client` — Runtime bridge to `/_kitshn/sdk.js` (`getMe`, `login`, `logout`, KV `get/set/delete` with `ifRevision` optimistic concurrency, R2 `uploadImage` with client-side resize/WebP compression, `collection` get/add/list/patch/delete with 429 rate-limit handling, recoverable public submissions through `prepareAdd`/`submit`/`addStatus`, and graceful offline/preview fallback).
+  1. `kitshn-cms/client` — Runtime bridge to `/_kitshn/sdk.js` (`getMe`, `login`, `logout`, KV `get/set/delete` with `ifRevision` optimistic concurrency, R2 `uploadImage` with client-side resize/WebP compression and HEIC conversion, `collection` get/add/list/patch/delete with 429 rate-limit handling, recoverable public submissions through `prepareAdd`/`submit`/`addStatus`, and graceful offline/preview fallback).
   2. `kitshn-cms/widgets` — Shared zero-dependency interactive UI primitives:
      - `initSlideshow(root)` — Crossfade hero slideshow with arrows, dots, swipe, pause-on-hover, keyboard, `prefers-reduced-motion`.
      - `initLightbox(options)` — Full-screen accessible photo lightbox with keyboard nav (`←`/`→`/`Esc`), touch swipe, zoom toggle (great for scanned letters & craftsmanship details), image counter, captions, and dynamic re-binding after live CMS edits.

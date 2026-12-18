@@ -1,6 +1,6 @@
 # kitshn-cms
 
-A content editor, live content hydrator, owner inbox and shared widgets for static sites that run as [kitshn](https://kitshn.com) Active Sites. Plain ES modules with hand-written TypeScript declarations and no runtime dependencies.
+A content editor, live content hydrator, owner inbox and shared widgets for static sites that run as [kitshn](https://kitshn.com) Active Sites. Plain ES modules with hand-written TypeScript declarations. The one runtime dependency, the `libheif-js` HEIC decoder, loads only when an editor uploads a HEIC photo the browser cannot decode.
 
 ```json
 "dependencies": { "kitshn-cms": "github:Yarden-zamir/kitshn-cms#<sha>" }
@@ -155,6 +155,10 @@ A KV manifest from an earlier version stores `sections` as a list of ids. It sti
 
 Photos go through `kitshn.upload` after the browser resizes them to at most 1600 px and re-encodes them as WebP (JPEG where WebP encoding is missing). GIF and SVG upload unchanged.
 
+iPhone photos often arrive as HEIC, which only Safari can show. Safari converts them with its own decoder. Chrome, Firefox and Android browsers load the `libheif-js` WASM decoder (about 730 KB gzipped) on the first HEIC upload and convert the photo to WebP or JPEG. Visitors and other uploads never load it. `isHeicFile` recognizes HEIC by MIME type, by `.heic`/`.heif`/`.hif` extension or by the file's `ftyp` brand. A photo that is not JPEG, PNG, WebP or AVIF and cannot be converted, such as a damaged HEIC, TIFF outside Safari or camera RAW, fails with `CmsError` code `unsupported_image` and is never uploaded.
+
+Vite and Astro put the decoder in its own chunk and warn that it is larger than 500 kB. Raise `build.chunkSizeWarningLimit` to silence the warning. Pages that load these modules without a bundler need an import map entry for `libheif-js/`, as in `examples/`.
+
 ## Security
 
 - **URLs.** Before it sets an `href`, an image `src` or a gallery link, the hydrator passes the value through `sanitizeUrl`. It allows `/path` (not `//host`), `./`, `../`, `#fragment`, `https://` and `http://`. Links may also use `mailto:` and `tel:`. It refuses `javascript:`, `data:`, `blob:`, `vbscript:`, other schemes, protocol-relative URLs and control characters. The element then keeps its built-in value. Call `sanitizeUrl(url, { allowMailTel })` in `onHydrate` and renderers too.
@@ -165,7 +169,7 @@ Photos go through `kitshn.upload` after the browser resizes them to at most 1600
 
 | Import | Main exports |
 | --- | --- |
-| `kitshn-cms/client` | `loadKitshnSdk`, `getMe`, `login`, `logout`, `kvGet`, `kvSet`, `kvDelete`, `subscribeKv`, `uploadImage`, `deleteUpload`, `submitCollectionRow`, `checkPendingSubmission`, `forgetPendingSubmission`, `getCollectionRow`, `addCollectionRow`, `listCollectionRows`, `patchCollectionRow`, `deleteCollectionRow`, `setKitshnSdk` |
+| `kitshn-cms/client` | `loadKitshnSdk`, `getMe`, `login`, `logout`, `kvGet`, `kvSet`, `kvDelete`, `subscribeKv`, `uploadImage`, `prepareImage`, `isImageFile`, `isHeicFile`, `deleteUpload`, `submitCollectionRow`, `checkPendingSubmission`, `forgetPendingSubmission`, `getCollectionRow`, `addCollectionRow`, `listCollectionRows`, `patchCollectionRow`, `deleteCollectionRow`, `setKitshnSdk` |
 | `kitshn-cms/hydrate` | `hydrateCms`, `loadCmsStore`, `applyCmsToDom`, `saveCmsSections`, `sanitizeUrl`, `resolveStorage` |
 | `kitshn-cms/editor` | `initCmsEditor`, `mountCmsStudio`, `createCmsSession` |
 | `kitshn-cms/widgets` | `initSlideshow`, `initLightbox`, `initYouTubeFacades`, `parseYouTubeId` |

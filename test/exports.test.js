@@ -1,5 +1,5 @@
 // Contract checks: every module has declarations that match its runtime exports, the exports map points at real
-// files, and the package ships with no runtime dependencies.
+// files, and the only runtime dependency is the HEIC decoder that client.js loads lazily.
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -23,11 +23,11 @@ function declaredNames(file, seen = new Set()) {
   return names;
 }
 
-test("package.json: ESM, no runtime dependencies, required subpaths", () => {
+test("package.json: ESM, only the lazy HEIC decoder as a runtime dependency, required subpaths", () => {
   assert.equal(pkg.name, "kitshn-cms");
   assert.equal(pkg.version, "1.0.0");
   assert.equal(pkg.type, "module");
-  assert.deepEqual(pkg.dependencies, {});
+  assert.deepEqual(Object.keys(pkg.dependencies), ["libheif-js"]);
   for (const sub of [".", "./client", "./hydrate", "./editor", "./widgets", "./styles.css"]) assert.ok(pkg.exports[sub], sub);
   for (const [sub, target] of Object.entries(pkg.exports)) {
     const files = typeof target === "string" ? [target] : Object.values(target);
@@ -52,11 +52,13 @@ for (const f of modules) {
   });
 }
 
-test("runtime code imports only relative modules (zero dependencies)", () => {
+test("runtime code imports only relative modules; libheif-js loads only through one dynamic import", () => {
   for (const f of modules) {
     const text = readFileSync(join(src, f), "utf8");
     for (const m of text.matchAll(/^\s*(?:import|export)[^"']*from\s+["']([^"']+)["']/gm))
       assert.ok(m[1].startsWith("./"), `${f} imports ${m[1]}`);
+    const dynamic = [...text.matchAll(/\bimport\(\s*["']([^"']+)["']/g)].map((m) => m[1]);
+    assert.deepEqual(dynamic, f === "client.js" ? ["libheif-js/libheif-wasm/libheif-bundle.mjs"] : [], f);
   }
 });
 
