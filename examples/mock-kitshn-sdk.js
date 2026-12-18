@@ -52,8 +52,11 @@ const kitshn = {
   login() {
     location.search = "";
   },
-  logout() {
-    location.search = "?anon";
+  // kitshn's logout ignores returnTo; the demo uses it to land where a signed-out owner would.
+  logout(returnTo) {
+    const url = new URL(returnTo || location.href, location.href);
+    url.searchParams.set("anon", "");
+    location.href = url.href;
   },
   kv(key) {
     return {

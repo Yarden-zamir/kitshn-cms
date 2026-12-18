@@ -13,7 +13,7 @@ import {
 } from "./client.js";
 import { btn, confirmDialog, downloadJson, h, pickFiles, toast, uiIcon } from "./dom.js";
 import { localeDir, localeName, renderField, renderFields } from "./fields.js";
-import { applyCmsToDom, loadCmsStore, parseRef, saveCmsSections } from "./hydrate.js";
+import { applyCmsToDom, clearCmsCache, loadCmsStore, parseRef, saveCmsSections } from "./hydrate.js";
 import { dirOf, resolveLocale, translator } from "./i18n.js";
 import {
   contactOf,
@@ -383,6 +383,19 @@ function renderBanners(app) {
 // ---------------------------------------------------------------------------------------------------------------
 // Toolbar, auth slot and save bar
 
+/** This page without an editor hash (`#cms-…`), to come back to after signing out. */
+function publicPageHref() {
+  if (typeof location === "undefined") return "/";
+  const hash = location.hash.startsWith("#cms-") ? "" : location.hash;
+  return location.pathname + location.search + hash;
+}
+
+/** Forgets this tab's cached published content, signs out and opens `returnTo`. */
+function signOut(config, returnTo) {
+  clearCmsCache(config.storage);
+  return logout(returnTo);
+}
+
 function renderLoginSlots(slots, me, t) {
   for (const slot of slots) {
     const b = h(
@@ -409,7 +422,7 @@ function createToolbar(app, inline, studio) {
     ? btn(t("inbox"), () => studio.open({ collection: app.config.collections[0].name }), { icon: "inbox", class: "kcms-tool" })
     : null;
   if (inboxBtn) inboxBtn.append(badge);
-  const outBtn = btn(t("signOut"), () => logout(), { icon: "logout", class: "kcms-tool kcms-tool-quiet" });
+  const outBtn = btn(t("signOut"), () => signOut(app.config, publicPageHref()), { icon: "logout", class: "kcms-tool kcms-tool-quiet" });
   const bar = h("div", { class: "kcms-toolbar", role: "toolbar", attrs: { "aria-label": t("ownerTools") } }, editBtn, studioBtn, inboxBtn, outBtn);
   app.host.append(bar);
   app.chrome.add(() => {
@@ -1104,7 +1117,7 @@ function createStudio(app, opts = {}) {
             if (ok) session.resetSection(s.id);
           }, { variant: "ghost", icon: "refresh" }));
         }))),
-      h("div", { class: "kcms-card" }, btn(t("signOut"), () => logout(), { icon: "logout", variant: "ghost" })));
+      h("div", { class: "kcms-card" }, btn(t("signOut"), () => signOut(config, app.page ? config.siteUrl ?? "/" : publicPageHref()), { icon: "logout", variant: "ghost" })));
   }
 
   session.subscribe((action) => {
@@ -1234,7 +1247,7 @@ export async function mountCmsStudio(container, config = {}) {
       uiIcon("lock", 28),
       h("p", { text: me.signedIn ? t("signedInNoAccess", { name: me.name ?? "" }) : t("noAccess") }),
       btn(t("signInToEdit"), () => login(), { variant: "primary" }),
-      me.signedIn && btn(t("signOut"), () => logout(), { variant: "ghost" })));
+      me.signedIn && btn(t("signOut"), () => signOut(config, config.siteUrl ?? "/"), { variant: "ghost" })));
     return { me, canEdit: false, session: null, openStudio() {}, destroy() {} };
   }
   container.replaceChildren();

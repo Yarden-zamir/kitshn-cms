@@ -7,7 +7,10 @@ import type { EditorAction, EditorState, EditorStore } from "./state.js";
 export interface EditorConfig extends CmsConfig {
   /** Show the footer login button even when no kitshn backend answers (static previews). Default false. */
   readonly alwaysShowLogin?: boolean;
-  /** Where the full-page Studio's site link points. Default "/". */
+  /**
+   * Where the full-page Studio's site link points, and where signing out of it returns. Default "/". Sign-out only
+   * follows a same-origin URL, else it returns to "/".
+   */
   readonly siteUrl?: string;
   /** Country calling code for local phone numbers in WhatsApp replies. Default "972". */
   readonly phoneCountryCode?: string;

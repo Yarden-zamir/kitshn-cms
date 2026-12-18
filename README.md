@@ -66,6 +66,8 @@ import { mountCmsStudio } from "kitshn-cms/editor";
 mountCmsStudio(document.querySelector("#studio"), config);
 ```
 
+*Sign Out* clears the kitshn and Access cookies of the site in place, then opens the page the owner was on, or `siteUrl` (default `/`) from the full-page Studio, signed out. It also forgets the cached published content of the tab. If the session survives, it falls back to kitshn's full logout page. Call `logout(returnTo)` from `kitshn-cms/client` to do the same from your own button.
+
 The site recipe needs a `cms` collection that only `control` can write (or `kv: true` for KV storage), plus `live: true` for live updates, `uploads` for photos and a `collections` entry per inbox. Give owners a `control` Wire.
 
 ```ts
@@ -155,7 +157,7 @@ Each tab keeps the published overrides it last read in sessionStorage, under `kc
 
 `onHydrate`, `renderGallery` and named renderers first run with `reason: "cache"`. They run again with `"load"` only for sections that changed. `kcms:hydrated` fires for both reasons.
 
-*Save & Publish* writes the new manifest and values through to the cache. If the cache lacks an unchanged section, the publish removes the entry instead, and the next page reads everything again. The cache holds only published content, never drafts, inbox rows or `kitshn.me()`. A missing, full or throwing sessionStorage only loses the cache. Set `cache: false` to turn it off, and call `clearCmsCache(storage)` to forget it, for example on logout from a private site.
+*Save & Publish* writes the new manifest and values through to the cache. If the cache lacks an unchanged section, the publish removes the entry instead, and the next page reads everything again. The cache holds only published content, never drafts, inbox rows or `kitshn.me()`. A missing, full or throwing sessionStorage only loses the cache. Set `cache: false` to turn it off, and call `clearCmsCache(storage)` to forget it. *Sign Out* in the editor already does.
 
 *Save & Publish* runs in three steps:
 

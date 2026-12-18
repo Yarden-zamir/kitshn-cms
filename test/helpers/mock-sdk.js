@@ -56,8 +56,8 @@ export function createMockSdk(options = {}) {
     login(returnTo) {
       calls.push(["login", returnTo]);
     },
-    logout() {
-      calls.push(["logout"]);
+    logout(returnTo) {
+      calls.push(["logout", returnTo]);
     },
     kv(key) {
       return {

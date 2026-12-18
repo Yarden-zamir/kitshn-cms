@@ -25,6 +25,8 @@ createServer(async (req, res) => {
     if (!upload) return res.writeHead(404).end("Not found");
     return res.writeHead(200, { "content-type": upload.type, "cache-control": "no-store" }).end(upload.body);
   }
+  // The demo's sign-out state lives in `?anon`, so the cookie-clearing logout requests only need an answer.
+  if (path === "/_kitshn/logout" || path === "/cdn-cgi/access/logout") return res.writeHead(204, { "cache-control": "no-store" }).end();
   if (path === "/_kitshn/sdk.js") path = "/examples/mock-kitshn-sdk.js";
   if (path.endsWith("/")) path += "index.html";
   const file = normalize(join(root, path));

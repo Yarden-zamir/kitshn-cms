@@ -128,7 +128,8 @@ export interface PreparedImage {
 export interface KitshnSdk {
   me(): Promise<Record<string, unknown>>;
   login(returnTo?: string): void;
-  logout(): void;
+  /** kitshn's SDK ignores `returnTo`; a stand-in may use it. */
+  logout(returnTo?: string): void;
   kv(key: string, opts?: { scope?: "me"; debounceMs?: number }): {
     get(): Promise<unknown>;
     set(value: unknown, opts?: WriteCondition): Promise<unknown>;
@@ -191,7 +192,12 @@ export declare function setKitshnSdk(sdk: KitshnSdk | null | undefined): void;
 export declare function loadKitshnSdk(): Promise<KitshnSdk | null>;
 export declare function getMe(): Promise<Me>;
 export declare function login(returnTo?: string): Promise<void>;
-export declare function logout(): Promise<void>;
+/**
+ * Signs the visitor out and returns them to `returnTo`, a same-origin path (default: this page; anything else: "/").
+ * Clears the kitshn and Access cookies of this host in place and confirms with `/_kitshn/me`. A session that
+ * survives falls back to the full `/_kitshn/logout` navigation.
+ */
+export declare function logout(returnTo?: string): Promise<void>;
 export declare function conditionOf(opts: WriteCondition | null | undefined): WriteCondition | undefined;
 export declare function conditionForEntry(
   entry: Pick<KvEntry, "version" | "revision"> | null | undefined,

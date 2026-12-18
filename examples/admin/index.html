@@ -20,7 +20,7 @@
       import { collections, defaults, sections } from "/examples/cms-config.js";
 
       const locale = new URLSearchParams(location.search).get("lang") === "he" ? "he" : "en";
-      await mountCmsStudio(document.querySelector("#studio"), { siteName: "Demo Woodshop", locale, defaults, sections, collections });
+      await mountCmsStudio(document.querySelector("#studio"), { siteName: "Demo Woodshop", siteUrl: "/examples/", locale, defaults, sections, collections });
     </script>
   </body>
 </html>

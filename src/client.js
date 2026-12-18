@@ -118,10 +118,62 @@ export async function login(returnTo) {
   }
 }
 
-export async function logout() {
+const LOGOUT_PATH = "/_kitshn/logout";
+const ACCESS_LOGOUT_PATH = "/cdn-cgi/access/logout";
+
+/**
+ * A same-origin path to return to: `returnTo` as a path, "/" when it points elsewhere or is not a URL, and this page
+ * when it is absent.
+ */
+function returnPath(returnTo) {
+  const here = typeof location !== "undefined" ? location : null;
+  if (returnTo === undefined || returnTo === null || returnTo === "")
+    return here ? here.pathname + here.search + here.hash : undefined;
+  if (typeof returnTo !== "string" || /[\u0000-\u001f\u007f\\]/.test(returnTo)) return "/";
+  if (!here) return /^\/(?!\/)/.test(returnTo) ? returnTo : "/";
+  try {
+    const url = new URL(returnTo, here.href);
+    if (url.origin !== here.origin || (url.protocol !== "https:" && url.protocol !== "http:")) return "/";
+    return url.pathname + url.search + url.hash;
+  } catch {
+    return "/";
+  }
+}
+
+/** Opens `target` as a fresh page load, also when it is this page or differs from it only by its hash. */
+function reopen(target) {
+  const here = location.pathname + location.search;
+  const hashAt = target.indexOf("#");
+  const base = hashAt < 0 ? target : target.slice(0, hashAt);
+  // A different document, or dropping the hash, is a full navigation by itself.
+  if (base !== here || (hashAt < 0 && location.hash)) return location.assign(target);
+  // A hash change alone does not load the page again.
+  if (target !== here + location.hash) location.assign(target);
+  location.reload();
+}
+
+/**
+ * Signs the visitor out and returns them to `returnTo` (a same-origin path; default: this page). In a browser it
+ * clears the kitshn and Access cookies of this host in place, checks `/_kitshn/me`, and only then opens `returnTo`,
+ * so the visitor stays on the site instead of the Access logout page. A session that survives falls back to the
+ * full `/_kitshn/logout` navigation.
+ */
+export async function logout(returnTo) {
+  const target = returnPath(returnTo);
   const sdk = await loadKitshnSdk();
-  if (sdk) return sdk.logout();
-  if (typeof location !== "undefined") location.href = "/_kitshn/logout";
+  if (sdk && typeof fetch === "function" && typeof location !== "undefined") {
+    for (const path of [LOGOUT_PATH, ACCESS_LOGOUT_PATH]) {
+      try {
+        await fetch(path, { method: "GET", credentials: "include", redirect: "manual", cache: "no-store" });
+      } catch {
+        // The check below decides.
+      }
+    }
+    const me = await getMe();
+    if (me.available && !me.signedIn) return reopen(target);
+  }
+  if (sdk) return sdk.logout(target);
+  if (typeof location !== "undefined") location.href = LOGOUT_PATH;
 }
 
 /** Picks one optimistic concurrency condition. A revision wins over a version. */
