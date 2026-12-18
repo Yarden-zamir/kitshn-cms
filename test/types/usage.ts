@@ -16,11 +16,15 @@ import {
 import { initCmsEditor, mountCmsStudio, type EditorConfig } from "kitshn-cms/editor";
 import {
   applyCmsToDom,
+  clearCmsCache,
   hydrateCms,
   loadCmsStore,
+  readCmsCache,
   sanitizeUrl,
   saveCmsSections,
+  type CmsCacheEntry,
   type CmsConfig,
+  type HydrateReason,
   type CmsSaveError,
   type CmsStorage,
 } from "kitshn-cms/hydrate";
@@ -119,8 +123,13 @@ async function main(): Promise<void> {
     if (e.isConflict) void e.savedMeta?.manifestRevision;
   }
   applyCmsToDom(loaded.store, asCms, document);
-  const runtime = await hydrateCms(asCms);
+  const runtime = await hydrateCms({ ...asCms, cache: false });
   runtime.startLive();
+  const cached: CmsCacheEntry | null = readCmsCache(asCms.storage);
+  if (cached) await loadCmsStore(asCms, { cached });
+  const reason: HydrateReason = "cache";
+  void reason;
+  clearCmsCache();
   runtime.stop();
   const title = getByPath<string>(loaded.store, "home.en.welcomeTitle");
   const next = setByPath(loaded.store, ["home", "en", "welcomeTitle"], title ?? "");

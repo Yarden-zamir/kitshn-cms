@@ -4,6 +4,7 @@ import { afterEach, test } from "node:test";
 import { setKitshnSdk } from "../src/client.js";
 import {
   applyCmsToDom,
+  clearCmsCache,
   hydrateCms,
   jsonBytes,
   loadCmsStore,
@@ -24,6 +25,9 @@ import { createMockSdk, seed } from "./helpers/mock-sdk.js";
 afterEach(() => {
   setKitshnSdk(undefined);
   delete globalThis.__kitshnCms;
+  // Node 22+ has a process-wide sessionStorage: keep the published-content cache from leaking between tests.
+  clearCmsCache({ kind: "kv" });
+  clearCmsCache({ kind: "collection", collection: "cms" });
 });
 
 const defaults = {

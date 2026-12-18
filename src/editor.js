@@ -202,7 +202,7 @@ export function createCmsSession(config = {}) {
       remoteDuringSave = null;
       emit({ type: "status" });
       try {
-        const saved = await saveCmsSections(changes, meta);
+        const saved = await saveCmsSections(changes, meta, { cache: config.cache !== false });
         meta = { ...meta, ...saved };
         store.dispatch({ type: "saved", sectionIds: changes.map((c) => c.sectionId) });
         const rt = runtime();

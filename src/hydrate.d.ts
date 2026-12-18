@@ -33,8 +33,11 @@ export interface HydrateContext {
   readonly reason: HydrateReason;
 }
 
-/** Why the page is being patched: first load, a live update from another tab, or an editor preview. */
-export type HydrateReason = "load" | "live" | "preview";
+/**
+ * Why the page is being patched: overrides this tab cached on an earlier page (painted before any request), the
+ * first load, a live update from another tab, or an editor preview.
+ */
+export type HydrateReason = "cache" | "load" | "live" | "preview";
 
 export interface OnHydrateContext {
   readonly config: CmsConfig;
@@ -63,6 +66,11 @@ export interface CmsConfig {
    * with `control` subscribes; other visitors open no socket unless the page calls `runtime.startLive()`.
    */
   readonly live?: boolean;
+  /**
+   * Keep published overrides in sessionStorage, paint them on the next page before any request, then revalidate
+   * (only sections with a new entry key are fetched). Holds only published content. Default true.
+   */
+  readonly cache?: boolean;
   /** The element to patch. Default `document`. */
   readonly root?: ParentNode;
   /** Re-render components that data attributes cannot express (slideshows, product grids, FAQ lists). */
@@ -180,15 +188,42 @@ export declare function normalizeManifest(value: unknown): CmsManifest;
 export declare function sanitizeUrl(raw: unknown, opts?: { allowMailTel?: boolean }): string | null;
 export declare function jsonBytes(value: unknown): number;
 export declare function mergeStore(defaults: CmsStore | undefined, overrides: CmsStore | undefined): CmsStore;
-export declare function loadCmsStore(config?: CmsConfig, opts?: { allSections?: boolean }): Promise<CmsLoadResult>;
+/** Published overrides this tab cached, as `readCmsCache` returns them. */
+export interface CmsCacheEntry {
+  readonly manifest: CmsManifest;
+  readonly manifestRevision: Revision | null;
+  readonly manifestVersion: number;
+  /** Section id → published value of the entry `manifest.sections` names. Never empty. */
+  readonly overrides: CmsStore;
+  /** `Date.now()` of the write. */
+  readonly savedAt: number | null;
+}
+
+/** The sessionStorage key prefix of the published-content cache. */
+export declare const CACHE_KEY_PREFIX: "kcms:cache:v1:";
+/** `kcms:cache:v1:kv` or `kcms:cache:v1:col:<collection>`. Throws a `CmsError` for an unknown storage. */
+export declare function cmsCacheKey(storage?: CmsConfig["storage"] | null): string;
+/** The cached published overrides of a backend (default KV), or null. Never throws. */
+export declare function readCmsCache(storage?: CmsConfig["storage"] | null): CmsCacheEntry | null;
+/** Forgets the cached published overrides of a backend (default KV). Never throws. */
+export declare function clearCmsCache(storage?: CmsConfig["storage"] | null): void;
+/**
+ * `cached` reuses the cached value of every section whose immutable key is unchanged; the manifest is always read.
+ * Unless `config.cache` is false, a load without errors updates the session cache.
+ */
+export declare function loadCmsStore(
+  config?: CmsConfig,
+  opts?: { allSections?: boolean; cached?: CmsCacheEntry | null },
+): Promise<CmsLoadResult>;
 /**
  * Writes new immutable section entries, swaps the manifest with one conditional write, then deletes the entries it
- * replaced. Rejects with a `CmsSaveError`; a stale manifest rejects with `isConflict: true`.
+ * replaced. Rejects with a `CmsSaveError`; a stale manifest rejects with `isConflict: true`. Unless `opts.cache` is
+ * false, a publish updates the session cache (or removes it when the cache lacks an unchanged section).
  */
 export declare function saveCmsSections<M extends CmsSaveMeta>(
   changes: ReadonlyArray<SectionChange>,
   meta: M,
-  opts?: { readonly storage?: CmsConfig["storage"] },
+  opts?: { readonly storage?: CmsConfig["storage"]; readonly cache?: boolean },
 ): Promise<Omit<M, keyof CmsSavedMeta> & CmsSavedMeta>;
 export declare function parseRef(ref: string | null | undefined): { sectionId: string; path: string };
 export declare function resolveRef(store: CmsStore, ref: string): unknown;

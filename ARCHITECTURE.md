@@ -42,6 +42,7 @@ A lightweight, schema-driven CMS core and interactive site runtime designed for 
 - One manifest (`cms-manifest` key, or row `manifest`) stores `{ version: number, updatedAt: string, sections: Record<sectionId, entryKey> }`. A public page load reads it in **1 single small request** and fetches only the entries it names.
 - Each published section version is an immutable entry: KV key `cms-sec-<sectionId>-<stamp>` or row `sec-<sectionId>-<stamp>` holding `{ sectionId, value }`. Each stays below 240 KiB.
 - A publish writes new entries create-only, swaps the manifest with one `ifRevision` write (`ifVersion: 0` on the first publish), then deletes the entries the old manifest named. A failure before the swap leaves the published manifest untouched. A stale manifest fails the swap with a conflict. A reader that finds a named entry already deleted re-reads the manifest once.
+- A tab caches the published overrides it read in sessionStorage (`kcms:cache:v1:kv` or `kcms:cache:v1:col:<collection>`). The next page paints them synchronously, then reads the manifest and fetches only the sections whose immutable key changed. A publish writes through; an emptied manifest removes the entry and patches the defaults back. `config.cache: false` turns it off.
 - A legacy KV manifest with `sections: string[]` still reads, mapping each id to `cms-sec-<id>`; the next publish migrates it.
 - Uploaded photos are stored via `kitshn.upload(file)` in R2 and referenced by their returned `/_kitshn/uploads/<id>` URL along with `width`, `height`, `alt`, and `uploadId`.
 

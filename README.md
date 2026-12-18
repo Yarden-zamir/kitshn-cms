@@ -143,6 +143,20 @@ Use the collection backend for new sites. KV remains the default so existing sit
 
 The manifest is `{ version, updatedAt, sections: { <sectionId>: <entry key> } }`. Each section entry is immutable and stays below 240 KiB (kitshn allows 256 KiB per value). Public pages read the manifest and only the entries it names.
 
+### Session cache
+
+Each tab keeps the published overrides it last read in sessionStorage, under `kcms:cache:v1:kv` or `kcms:cache:v1:col:<collection>`. On the next page, `hydrateCms` paints them before it sends any request (`reason: "cache"`), then revalidates:
+
+- It always reads the manifest.
+- Entry keys are immutable, so it reuses every cached section whose key the manifest still names and fetches only the others. An unchanged manifest costs one request and patches nothing twice.
+- A legacy `cms-sec-<id>` key can change in place, so it is always fetched.
+- When the server no longer overrides a cached section, the section goes back to its defaults and the entry is removed. A field without a default keeps the cached value until the next page load.
+- If the manifest read fails, the cached content stays on the page.
+
+`onHydrate`, `renderGallery` and named renderers first run with `reason: "cache"`. They run again with `"load"` only for sections that changed. `kcms:hydrated` fires for both reasons.
+
+*Save & Publish* writes the new manifest and values through to the cache. If the cache lacks an unchanged section, the publish removes the entry instead, and the next page reads everything again. The cache holds only published content, never drafts, inbox rows or `kitshn.me()`. A missing, full or throwing sessionStorage only loses the cache. Set `cache: false` to turn it off, and call `clearCmsCache(storage)` to forget it, for example on logout from a private site.
+
 *Save & Publish* runs in three steps:
 
 1. Write each changed section to a new entry. The write is create-only, so a published entry never changes.
@@ -170,7 +184,7 @@ Vite and Astro put the decoder in its own chunk and warn that it is larger than 
 | Import | Main exports |
 | --- | --- |
 | `kitshn-cms/client` | `loadKitshnSdk`, `getMe`, `login`, `logout`, `kvGet`, `kvSet`, `kvDelete`, `subscribeKv`, `uploadImage`, `prepareImage`, `isImageFile`, `isHeicFile`, `deleteUpload`, `submitCollectionRow`, `checkPendingSubmission`, `forgetPendingSubmission`, `getCollectionRow`, `addCollectionRow`, `listCollectionRows`, `patchCollectionRow`, `deleteCollectionRow`, `setKitshnSdk` |
-| `kitshn-cms/hydrate` | `hydrateCms`, `loadCmsStore`, `applyCmsToDom`, `saveCmsSections`, `sanitizeUrl`, `resolveStorage` |
+| `kitshn-cms/hydrate` | `hydrateCms`, `loadCmsStore`, `applyCmsToDom`, `saveCmsSections`, `sanitizeUrl`, `resolveStorage`, `readCmsCache`, `clearCmsCache` |
 | `kitshn-cms/editor` | `initCmsEditor`, `mountCmsStudio`, `createCmsSession` |
 | `kitshn-cms/widgets` | `initSlideshow`, `initLightbox`, `initYouTubeFacades`, `parseYouTubeId` |
 | `kitshn-cms/path` | `getByPath`, `setByPath`, `deleteByPath`, `cloneJson`, `deepMerge` |

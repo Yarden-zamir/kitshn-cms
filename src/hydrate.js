@@ -115,6 +115,119 @@ export function mergeStore(defaults, overrides) {
   return store;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Session cache. A tab keeps the published overrides it last read, so the next page of the site paints them before
+// any request and then revalidates. It holds only published content (never drafts, inbox rows or `me`), one entry per
+// storage backend. Its invariant: `overrides[id]` is the value of the entry `manifest.sections[id]` names. Section
+// keys are immutable, so a section whose key is unchanged is reused without a read. Every access is guarded: a
+// missing, full or throwing sessionStorage only loses the cache.
+
+/** The sessionStorage key prefix of the published-content cache. */
+export const CACHE_KEY_PREFIX = "kcms:cache:v1:";
+
+/** The sessionStorage key that caches published overrides of one backend: `kcms:cache:v1:kv` or `…:col:<name>`. */
+export function cmsCacheKey(storage) {
+  const s = resolveStorage(storage);
+  return s.kind === "kv" ? `${CACHE_KEY_PREFIX}kv` : `${CACHE_KEY_PREFIX}col:${s.collection}`;
+}
+
+function sessionStore() {
+  try {
+    const store = globalThis.sessionStorage;
+    return store && typeof store.getItem === "function" ? store : null;
+  } catch {
+    return null;
+  }
+}
+
+function cacheKeyOrNull(storage) {
+  try {
+    return cmsCacheKey(storage);
+  } catch {
+    return null;
+  }
+}
+
+function removeCacheKey(key) {
+  try {
+    sessionStore()?.removeItem(key);
+  } catch {
+    // Nothing to do: the next load revalidates anyway.
+  }
+}
+
+/** Forgets the cached published overrides of a backend (default KV). Never throws. */
+export function clearCmsCache(storage) {
+  const key = cacheKeyOrNull(storage);
+  if (key) removeCacheKey(key);
+}
+
+/** The cached published overrides of a backend (default KV), or null when absent, empty or unreadable. Never throws. */
+export function readCmsCache(storage) {
+  const key = cacheKeyOrNull(storage);
+  if (!key) return null;
+  let text;
+  try {
+    text = sessionStore()?.getItem(key);
+  } catch {
+    return null;
+  }
+  if (typeof text !== "string" || !text) return null;
+  let v;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    v = null;
+  }
+  if (!isPlainObject(v) || !isPlainObject(v.overrides)) {
+    removeCacheKey(key);
+    return null;
+  }
+  const manifest = normalizeManifest(v.manifest);
+  /** @type {Record<string, any>} */
+  const overrides = {};
+  for (const [id, value] of Object.entries(v.overrides))
+    if (id !== "__proto__" && Object.hasOwn(manifest.sections, id) && value !== null && value !== undefined) overrides[id] = value;
+  if (Object.keys(overrides).length === 0) {
+    removeCacheKey(key);
+    return null;
+  }
+  return {
+    manifest,
+    manifestRevision: typeof v.manifestRevision === "string" ? v.manifestRevision : null,
+    manifestVersion: typeof v.manifestVersion === "number" && Number.isFinite(v.manifestVersion) ? v.manifestVersion : 0,
+    overrides,
+    savedAt: typeof v.savedAt === "number" ? v.savedAt : null,
+  };
+}
+
+/** Stores published overrides, or removes the entry when there are none. A failed write removes the stale entry. */
+function writeCmsCache(storage, { manifest, manifestRevision, manifestVersion, overrides }) {
+  const key = cacheKeyOrNull(storage);
+  if (!key) return;
+  if (!overrides || Object.keys(overrides).length === 0) {
+    removeCacheKey(key);
+    return;
+  }
+  try {
+    const text = JSON.stringify({ manifest, manifestRevision, manifestVersion, overrides, savedAt: Date.now() });
+    const store = sessionStore();
+    if (store) store.setItem(key, text);
+  } catch {
+    removeCacheKey(key);
+  }
+}
+
+/**
+ * Whether a cached section value still stands for `key`: the cache names the same immutable key. A legacy mutable
+ * key (`cms-sec-<id>`) can change in place, so it is always read again.
+ */
+function reusable(cached, id, key) {
+  return Boolean(
+    cached && key && key !== sectionKey(id) && cached.manifest?.sections?.[id] === key && Object.hasOwn(cached.overrides ?? {}, id),
+  );
+}
+
 function makeResult(parts) {
   const result = {
     ...parts,
@@ -184,7 +297,7 @@ function backendOf(storage) {
   };
 }
 
-async function readStore(backend, ids, manifestEntry, errors) {
+async function readStore(backend, ids, manifestEntry, errors, cached) {
   const manifest = normalizeManifest(manifestEntry?.value);
   const revisions = {};
   const versions = {};
@@ -194,6 +307,8 @@ async function readStore(backend, ids, manifestEntry, errors) {
     [...ids].map(async (id) => {
       const key = manifest.sections[id];
       if (!key) return [id, null];
+      // An immutable entry is created once (version 1); its revision is not cached.
+      if (reusable(cached, id, key)) return [id, { value: cached.overrides[id], version: 1, revision: null }];
       try {
         return [id, await backend.readSection(key)];
       } catch (error) {
@@ -220,6 +335,10 @@ async function readStore(backend, ids, manifestEntry, errors) {
  * Reads the manifest and the section entries it names, from `config.storage` (default KV). `allSections` also
  * reports every configured section in `versions`/`revisions` (0/null when unpublished), as the editor expects.
  * Never throws: a missing backend or a failed read leaves the defaults in place and is reported in `errors`.
+ *
+ * `cached` (from `readCmsCache`) reuses the value of every section whose immutable key the cache already names, so an
+ * unchanged manifest costs one read. The manifest itself is always read. Unless `config.cache` is false, a load
+ * without errors stores what it read in the session cache, or removes the entry when nothing is published.
  */
 export async function loadCmsStore(config = {}, opts = {}) {
   const defaults = config.defaults ?? {};
@@ -249,22 +368,31 @@ export async function loadCmsStore(config = {}, opts = {}) {
     return ids;
   };
 
+  const cached = opts.cached ?? null;
   let read = { manifest: normalizeManifest(manifestEntry?.value), revisions: {}, versions: {}, overrides: {}, missing: 0 };
   if (backend && manifestEntry !== null) {
-    read = await readStore(backend, idsOf(manifestEntry), manifestEntry, errors);
+    read = await readStore(backend, idsOf(manifestEntry), manifestEntry, errors, cached);
     // A named entry is gone: a publish retired it between our two reads. Read the newer manifest once.
     if (read.missing > 0) {
       try {
         const again = await backend.readManifest();
         if (again && again.revision !== manifestEntry.revision) {
           manifestEntry = again;
-          read = await readStore(backend, idsOf(again), again, errors);
+          read = await readStore(backend, idsOf(again), again, errors, cached);
         }
       } catch (error) {
         errors.push({ key: backend.manifestKey, error });
       }
     }
   }
+
+  if (config.cache !== false && backend && manifestEntry !== null && errors.length === 0)
+    writeCmsCache(backend.storage, {
+      manifest: read.manifest,
+      manifestRevision: manifestEntry.revision ?? null,
+      manifestVersion: manifestEntry.version ?? 0,
+      overrides: read.overrides,
+    });
 
   return makeResult({
     store: mergeStore(defaults, read.overrides),
@@ -369,18 +497,44 @@ export async function saveCmsSections(changes, meta, opts = {}) {
   const retired = retire.filter((_, i) => results[i].status === "fulfilled");
   const cleanupFailed = retire.filter((_, i) => results[i].status === "rejected");
 
+  const manifestRevision = entry?.revision ?? null;
+  const manifestVersion = entry?.version ?? (meta.manifestVersion ?? 0) + 1;
+  if (opts.cache !== false) cacheSaved(backend.storage, changes, { manifest, manifestRevision, manifestVersion });
+
   return {
     ...meta,
     storage: backend.storage,
     revisions,
     versions,
     manifest,
-    manifestRevision: entry?.revision ?? null,
-    manifestVersion: entry?.version ?? (meta.manifestVersion ?? 0) + 1,
+    manifestRevision,
+    manifestVersion,
     written,
     retired,
     cleanupFailed,
   };
+}
+
+/**
+ * Writes a publish through to the session cache, so the next page shows it at once. A written section takes its new
+ * value; an unchanged one keeps the cached value of the same key. When the cache lacks one, the entry is removed and
+ * the next page reads everything again.
+ */
+function cacheSaved(storage, changes, { manifest, manifestRevision, manifestVersion }) {
+  const values = new Map();
+  for (const change of changes) if (!change.reset) values.set(change.sectionId, change.value);
+  const cached = readCmsCache(storage);
+  /** @type {Record<string, any>} */
+  const overrides = {};
+  for (const [id, key] of Object.entries(manifest.sections)) {
+    if (values.has(id)) overrides[id] = values.get(id);
+    else if (cached && cached.manifest.sections[id] === key && Object.hasOwn(cached.overrides, id)) overrides[id] = cached.overrides[id];
+    else {
+      clearCmsCache(storage);
+      return;
+    }
+  }
+  writeCmsCache(storage, { manifest, manifestRevision, manifestVersion, overrides });
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -657,10 +811,28 @@ function emit(name, detail) {
  * Opens no live socket by default. A `/_kitshn/live` socket shares the names of signed-in visitors through presence
  * and counts toward the Site's anonymous socket limit, so `live: true` follows published edits only for a caller
  * with `control` (an editor). A page can still opt a visitor in explicitly with `runtime.startLive()`.
+ *
+ * Unless `config.cache` is false, the overrides this tab cached on an earlier page are painted synchronously, before
+ * any request (`reason: "cache"`), and then revalidated: the manifest is read, only sections with a new key are
+ * fetched, and only sections that changed are patched again. A section the server no longer overrides is patched
+ * back to its defaults.
  */
 export async function hydrateCms(config = {}) {
   const root = config.root ?? (typeof document === "undefined" ? null : document);
-  const result = await loadCmsStore(config);
+  const cached = config.cache === false ? null : readCmsCache(config.storage);
+  /** @type {string[]} */
+  const painted = [];
+  if (cached) {
+    try {
+      const store = mergeStore(config.defaults ?? {}, cached.overrides);
+      painted.push(...Object.keys(cached.overrides));
+      applyCmsToDom(store, config, root, "cache", painted);
+      emit("kcms:hydrated", { store, reason: "cache" });
+    } catch (error) {
+      console.warn("[kitshn-cms] could not apply cached content", error);
+    }
+  }
+  const result = await loadCmsStore(config, { cached });
   /** @type {(() => void) | null} */
   let stopLive = null;
   /** @type {any} */
@@ -675,7 +847,10 @@ export async function hydrateCms(config = {}) {
       return applyCmsToDom(store, config, root, reason);
     },
     async refresh() {
-      const next = await loadCmsStore(config);
+      const useCache = config.cache !== false;
+      const next = await loadCmsStore(config, { cached: useCache ? readCmsCache(config.storage) : null });
+      // A refresh follows a known change: a failed one must not leave the older content for the next page.
+      if (useCache && next.errors.length) clearCmsCache(config.storage);
       runtime.result = next;
       runtime.store = next.store;
       runtime.stale = false;
@@ -718,8 +893,14 @@ export async function hydrateCms(config = {}) {
       };
     },
   };
-  // The HTML already shows the defaults: patch only the sections with published overrides.
-  if (result.hasOverrides) applyCmsToDom(result.store, config, root, "load", Object.keys(result.overrides));
+  // The HTML already shows the defaults: patch only the sections with published overrides, minus those the cache
+  // already painted with the same entry, plus cached sections the server no longer overrides (back to defaults). A
+  // failed read keeps what the cache painted.
+  const changed = Object.keys(result.overrides).filter(
+    (id) => !(painted.includes(id) && reusable(cached, id, result.manifest.sections[id])),
+  );
+  if (result.available && result.errors.length === 0) for (const id of painted) if (!Object.hasOwn(result.overrides, id)) changed.push(id);
+  if (changed.length) applyCmsToDom(result.store, config, root, "load", changed);
   if (config.live === true && result.available) {
     const me = await getMe();
     if (me.signedIn && me.canControl) runtime.startLive();
