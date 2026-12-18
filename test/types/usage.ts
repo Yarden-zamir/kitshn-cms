@@ -1,0 +1,104 @@
+// Compile-only checks: the package resolves through its own exports map and the declarations fit together.
+import {
+  getMe,
+  kvGet,
+  kvSet,
+  submitCollectionRow,
+  uploadImage,
+  type CollectionRow,
+  type KitshnSdk,
+  type SubmitResult,
+} from "kitshn-cms/client";
+import { initCmsEditor, mountCmsStudio, type EditorConfig } from "kitshn-cms/editor";
+import { applyCmsToDom, hydrateCms, loadCmsStore, saveCmsSections, type CmsConfig } from "kitshn-cms/hydrate";
+import { getByPath, setByPath } from "kitshn-cms/path";
+import { validateSchema, type SectionSchema } from "kitshn-cms/schema";
+import { changesForSave, createEditorStore } from "kitshn-cms/state";
+import { initLightbox, initSlideshow, initYouTubeFacades } from "kitshn-cms/widgets";
+import * as all from "kitshn-cms";
+
+const sections: SectionSchema[] = [
+  {
+    id: "home",
+    label: { en: "Home", he: "בית" },
+    page: "/",
+    fields: [
+      { type: "bilingual", fields: [{ key: "welcomeTitle", type: "text" }, { key: "intro", type: "paragraphs" }] },
+      { key: "hero", type: "gallery", captions: false },
+      { key: "cover", type: "image", valueFormat: "object" },
+      { key: "showBanner", type: "boolean" },
+      { key: "layout", type: "select", options: ["grid", { value: "list", label: { en: "List", he: "רשימה" } }] },
+      {
+        key: "tours",
+        type: "list",
+        itemLabel: "{locale}.title",
+        itemImage: "photos[0]",
+        defaultItem: () => ({ slug: "new-tour", en: { title: "" }, he: { title: "" }, photos: [] }),
+        fields: [
+          { key: "slug", type: "text", required: true },
+          { type: "bilingual", fields: [{ key: "title", type: "text" }] },
+          { key: "priceIls", type: "number", min: 0, unit: "₪" },
+          { key: "photos", type: "gallery" },
+          { key: "details", type: "object", fields: [{ key: "url", type: "url" }] },
+          { key: "name", type: "bilingual", of: { type: "textarea" } },
+        ],
+      },
+    ],
+  },
+];
+
+const config: EditorConfig = {
+  siteName: "Example",
+  locale: "he",
+  defaults: { home: { en: { welcomeTitle: "Hi" }, he: { welcomeTitle: "שלום" } } },
+  sections,
+  collections: [{ name: "inquiries", label: "Inquiries", emailField: "email", fields: [{ key: "message", format: "multiline" }] }],
+  live: true,
+  onHydrate(store, ctx) {
+    const title: string | undefined = store.home?.en?.welcomeTitle;
+    void title;
+    void ctx.reason;
+  },
+  renderGallery(el, items) {
+    el.setAttribute("data-count", String(items.length));
+    return false;
+  },
+};
+const asCms: CmsConfig = config;
+
+async function main(): Promise<void> {
+  const me = await getMe();
+  if (me.canControl) await initCmsEditor(config);
+  const admin = document.querySelector<HTMLElement>("#admin");
+  if (admin) await mountCmsStudio(admin, config);
+  const entry = await kvGet<{ version: number }>("cms-manifest");
+  if (entry) await kvSet("cms-manifest", entry.value, { ifRevision: entry.revision ?? undefined });
+  const result: SubmitResult = await submitCollectionRow("inquiries", { name: "A", email: "a@example.com" });
+  if (!result.ok && result.reason === "rate_limited") void result.retryAfterSec;
+  const file = new File([], "a.jpg", { type: "image/jpeg" });
+  const up = await uploadImage(file, { maxDim: 1200 });
+  const src: string = up.src;
+  void src;
+  const loaded = await loadCmsStore(asCms, { allSections: true });
+  const store = createEditorStore({ base: loaded.store, defaults: loaded.defaults });
+  store.dispatch({ type: "set", sectionId: "home", path: "tours[slug=ramadan-nights].priceIls", value: 120 });
+  await saveCmsSections(changesForSave(store.getState()), loaded);
+  applyCmsToDom(loaded.store, asCms, document);
+  const runtime = await hydrateCms(asCms);
+  runtime.stop();
+  const title = getByPath<string>(loaded.store, "home.en.welcomeTitle");
+  const next = setByPath(loaded.store, ["home", "en", "welcomeTitle"], title ?? "");
+  void next;
+  const problems: string[] = validateSchema({ sections });
+  void problems;
+  const show = initSlideshow(document.querySelector("[data-slideshow]"), { interval: 5000 });
+  show.goTo(1);
+  const lb = initLightbox();
+  lb.open([{ src: "/a.jpg", caption: "A" }]);
+  initYouTubeFacades(document).refresh();
+  const row: CollectionRow = { id: "x", data: {}, version: 1, createdAt: 0, updatedAt: 0 };
+  void row;
+  const sdk: KitshnSdk | null = await all.loadKitshnSdk();
+  void sdk;
+}
+void main;

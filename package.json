@@ -1,0 +1,76 @@
+{
+  "name": "kitshn-cms",
+  "version": "1.0.0",
+  "description": "Zero-dependency schema-driven CMS, live content hydrator, owner inbox and shared widgets for kitshn Active Sites.",
+  "license": "MIT",
+  "author": "Yarden Zamir",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yarden-zamir/kitshn-cms.git"
+  },
+  "type": "module",
+  "sideEffects": [
+    "*.css"
+  ],
+  "main": "./src/index.js",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.js"
+    },
+    "./client": {
+      "types": "./src/client.d.ts",
+      "import": "./src/client.js"
+    },
+    "./hydrate": {
+      "types": "./src/hydrate.d.ts",
+      "import": "./src/hydrate.js"
+    },
+    "./editor": {
+      "types": "./src/editor.d.ts",
+      "import": "./src/editor.js"
+    },
+    "./widgets": {
+      "types": "./src/widgets.d.ts",
+      "import": "./src/widgets.js"
+    },
+    "./path": {
+      "types": "./src/path.d.ts",
+      "import": "./src/path.js"
+    },
+    "./schema": {
+      "types": "./src/schema.d.ts",
+      "import": "./src/schema.js"
+    },
+    "./state": {
+      "types": "./src/state.d.ts",
+      "import": "./src/state.js"
+    },
+    "./inbox": {
+      "types": "./src/inbox.d.ts",
+      "import": "./src/inbox.js"
+    },
+    "./styles.css": "./src/styles.css",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "ARCHITECTURE.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "typecheck": "tsc -p tsconfig.json",
+    "check": "npm run typecheck && npm test",
+    "demo": "node examples/serve.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "typescript": "^7.1.2"
+  }
+}

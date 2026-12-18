@@ -1,0 +1,85 @@
+// Contract checks: every module has declarations that match its runtime exports, the exports map points at real
+// files, and the package ships with no runtime dependencies.
+import assert from "node:assert/strict";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const src = join(root, "src");
+const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+
+function declaredNames(file, seen = new Set()) {
+  const text = readFileSync(file, "utf8");
+  const names = new Set();
+  for (const m of text.matchAll(/^export declare (?:function|const|class|let) ([A-Za-z_$][\w$]*)/gm)) names.add(m[1]);
+  for (const m of text.matchAll(/^export \* from "\.\/([\w-]+)\.js";/gm)) {
+    const target = join(src, `${m[1]}.d.ts`);
+    if (seen.has(target)) continue;
+    seen.add(target);
+    for (const n of declaredNames(target, seen)) names.add(n);
+  }
+  return names;
+}
+
+test("package.json: ESM, no runtime dependencies, required subpaths", () => {
+  assert.equal(pkg.name, "kitshn-cms");
+  assert.equal(pkg.version, "1.0.0");
+  assert.equal(pkg.type, "module");
+  assert.deepEqual(pkg.dependencies, {});
+  for (const sub of [".", "./client", "./hydrate", "./editor", "./widgets", "./styles.css"]) assert.ok(pkg.exports[sub], sub);
+  for (const [sub, target] of Object.entries(pkg.exports)) {
+    const files = typeof target === "string" ? [target] : Object.values(target);
+    for (const f of files) assert.ok(existsSync(join(root, f)), `${sub} → ${f}`);
+  }
+});
+
+const modules = readdirSync(src).filter((f) => f.endsWith(".js"));
+
+test("every src module has a .d.ts", () => {
+  assert.ok(modules.length >= 10);
+  for (const f of modules) assert.ok(existsSync(join(src, f.replace(/\.js$/, ".d.ts"))), `${f} has no declarations`);
+});
+
+for (const f of modules) {
+  test(`declarations of ${f} match its runtime exports`, async () => {
+    const mod = await import(join(src, f));
+    const runtime = new Set(Object.keys(mod));
+    const declared = declaredNames(join(src, f.replace(/\.js$/, ".d.ts")));
+    assert.deepEqual([...runtime].filter((n) => !declared.has(n)).sort(), [], "exported but not declared");
+    assert.deepEqual([...declared].filter((n) => !runtime.has(n)).sort(), [], "declared but not exported");
+  });
+}
+
+test("runtime code imports only relative modules (zero dependencies)", () => {
+  for (const f of modules) {
+    const text = readFileSync(join(src, f), "utf8");
+    for (const m of text.matchAll(/^\s*(?:import|export)[^"']*from\s+["']([^"']+)["']/gm))
+      assert.ok(m[1].startsWith("./"), `${f} imports ${m[1]}`);
+  }
+});
+
+function splitTopLevel(group) {
+  const out = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of group) {
+    if (ch === "(") depth++;
+    if (ch === ")") depth--;
+    if (ch === "," && depth === 0) {
+      out.push(cur.trim());
+      cur = "";
+    } else cur += ch;
+  }
+  out.push(cur.trim());
+  return out.filter(Boolean);
+}
+
+test("styles.css stays scoped to kcms classes and data-cms attributes", () => {
+  const css = readFileSync(join(src, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const selectors = [...css.matchAll(/(^|[{};])\s*([^{}@;]+)\{/g)].map((m) => m[2].trim()).filter((s) => s && !/^(from|to|\d+%)$/.test(s));
+  for (const group of selectors)
+    for (const sel of splitTopLevel(group))
+      assert.ok(/kcms|data-cms/.test(sel), `unscoped selector: ${sel}`);
+});

@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  contactOf,
+  countByStatus,
+  filterRows,
+  itemsTotal,
+  mailtoUrl,
+  normalizePhone,
+  parseItems,
+  rowFields,
+  rowStatus,
+  whatsappUrl,
+} from "../src/inbox.js";
+
+const rows = [
+  { id: "1", data: { name: "Dana", email: "dana@example.com", message: "Hello", status: "new" } },
+  { id: "2", data: { name: "יוסי", phone: "052-123-4567", message: "שלום", status: "replied" } },
+  { id: "3", data: { name: "Old", message: "Archived one", status: "archived" } },
+  { id: "4", data: { name: "No status", itemsJson: '[{"name":"Bowl","qty":2,"priceIls":120},{"title":"Spoon","price":"30"}]' } },
+];
+
+test("statuses default to new and count per status", () => {
+  assert.equal(rowStatus(rows[3]), "new");
+  assert.deepEqual(countByStatus(rows), { all: 4, new: 2, replied: 1, archived: 1 });
+  assert.equal(rowStatus({ data: { state: "done" } }, { statusField: "state" }), "done");
+});
+
+test("filterRows by status and accent/niqqud-insensitive text", () => {
+  assert.deepEqual(filterRows(rows, { status: "new" }).map((r) => r.id), ["1", "4"]);
+  assert.deepEqual(filterRows(rows, { query: "SHALOM" }).map((r) => r.id), []);
+  assert.deepEqual(filterRows(rows, { query: "שָׁלוֹם" }).map((r) => r.id), ["2"]);
+  assert.deepEqual(filterRows(rows, { query: "bowl", status: "all" }).map((r) => r.id), ["4"]);
+});
+
+test("phone numbers and reply links", () => {
+  assert.equal(normalizePhone("052-123-4567"), "972521234567");
+  assert.equal(normalizePhone("+972 52 123 4567"), "972521234567");
+  assert.equal(normalizePhone("00972521234567"), "972521234567");
+  assert.equal(normalizePhone("+1 (415) 555-0100"), "14155550100");
+  assert.equal(normalizePhone("12"), null);
+  assert.equal(normalizePhone(null), null);
+  assert.equal(whatsappUrl("052-123-4567"), "https://api.whatsapp.com/send?phone=972521234567");
+  assert.equal(whatsappUrl("052-123-4567", "היי"), "https://api.whatsapp.com/send?phone=972521234567&text=%D7%94%D7%99%D7%99");
+  assert.equal(whatsappUrl("abc"), null);
+  assert.equal(mailtoUrl("dana@example.com", "Re: Tours"), "mailto:dana@example.com?subject=Re%3A%20Tours");
+  assert.equal(mailtoUrl("not an email"), null);
+  assert.equal(mailtoUrl("a@b.co?bcc=x@y.z"), null, "no header injection");
+});
+
+test("order lines from itemsJson", () => {
+  const lines = parseItems(rows[3].data.itemsJson);
+  assert.deepEqual(lines.map(({ raw, ...l }) => l), [
+    { name: "Bowl", qty: 2, price: 120, total: 240 },
+    { name: "Spoon", qty: 1, price: 30, total: 30 },
+  ]);
+  assert.equal(itemsTotal(lines), 270);
+  assert.equal(parseItems("not json"), null);
+  assert.equal(parseItems({ a: 1 }), null);
+  assert.equal(itemsTotal([{ total: null }]), null);
+});
+
+test("rowFields and contactOf", () => {
+  assert.deepEqual(rowFields(rows[0]).map((f) => [f.key, f.format]), [
+    ["name", "text"],
+    ["email", "email"],
+    ["message", "text"],
+  ]);
+  assert.equal(rowFields(rows[3]).find((f) => f.key === "itemsJson").format, "items");
+  assert.deepEqual(rowFields(rows[0], { fields: [{ key: "message", format: "multiline" }, { key: "missing" }] }).map((f) => f.key), ["message"]);
+  assert.equal(contactOf(rows[1], {}, "phone"), "052-123-4567");
+  assert.equal(contactOf(rows[0], {}, "email"), "dana@example.com");
+  assert.equal(contactOf(rows[0], { nameField: "message" }, "name"), "Hello");
+});

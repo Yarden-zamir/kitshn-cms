@@ -1,0 +1,189 @@
+/** The opaque revision kitshn returns with every stored key and row (`r` + 32 hex characters). */
+export type Revision = string;
+
+export interface WriteCondition {
+  readonly ifRevision?: Revision;
+  readonly ifVersion?: number;
+}
+
+export interface KvEntry<T = unknown> {
+  readonly value: T | null;
+  /** 0 for a key that does not exist. */
+  readonly version: number;
+  readonly revision: Revision | null;
+  readonly updatedAt: number | null;
+  readonly updatedBy: string | null;
+}
+
+export interface Me {
+  /** False when the page is not served by a kitshn Active Site, or `me()` failed. */
+  readonly available: boolean;
+  readonly signedIn: boolean;
+  readonly canView: boolean;
+  readonly canUse: boolean;
+  readonly canControl: boolean;
+  readonly name: string | null;
+  readonly principalId: string | null;
+  readonly level: "view" | "use" | "control" | null | string;
+  readonly error?: string;
+  readonly [extra: string]: unknown;
+}
+
+export interface CollectionRow<T extends Record<string, unknown> = Record<string, unknown>> {
+  readonly id: string;
+  readonly collection?: string;
+  readonly data: T;
+  readonly version: number;
+  readonly revision?: Revision;
+  readonly createdBy?: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface ListRowsOptions {
+  readonly where?: Readonly<Record<string, string | number | boolean | null>>;
+  readonly sort?: string;
+  readonly dir?: "asc" | "desc";
+  readonly limit?: number;
+  readonly cursor?: string | null;
+  readonly includeTotal?: boolean;
+}
+
+export interface ListRowsResult<T extends Record<string, unknown> = Record<string, unknown>> {
+  readonly rows: CollectionRow<T>[];
+  readonly cursor: string | null;
+  readonly total?: number;
+}
+
+export type SubmitResult =
+  | { readonly ok: true; readonly id: string | null }
+  | {
+      readonly ok: false;
+      readonly reason: "unavailable" | "rate_limited" | "error";
+      readonly message: string;
+      readonly status?: number | null;
+      readonly retryAfterSec?: number;
+    };
+
+export interface UploadImageOptions {
+  /** Longest side after resizing. Default 1600. */
+  readonly maxDim?: number;
+  /** Encoder quality from 0 to 1. Default 0.84. */
+  readonly quality?: number;
+  readonly alt?: string;
+}
+
+export interface UploadedImage {
+  readonly id: string;
+  /** The `/_kitshn/uploads/<id>` URL. */
+  readonly src: string;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly alt: string;
+  readonly filename: string;
+  readonly sizeBytes: number | null;
+  readonly contentType: string | null;
+}
+
+export interface PreparedImage {
+  readonly file: Blob & { readonly name?: string };
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly processed: boolean;
+}
+
+/** The subset of `/_kitshn/sdk.js` this package calls. */
+export interface KitshnSdk {
+  me(): Promise<Record<string, unknown>>;
+  login(returnTo?: string): void;
+  logout(): void;
+  kv(key: string, opts?: { scope?: "me"; debounceMs?: number }): {
+    get(): Promise<unknown>;
+    set(value: unknown, opts?: WriteCondition): Promise<unknown>;
+    delete(opts?: WriteCondition): Promise<unknown>;
+    subscribe(cb: (entry: any) => void): () => void;
+  };
+  collection(name: string): {
+    list(opts?: ListRowsOptions): Promise<any>;
+    add(data: Record<string, unknown>, opts?: { id?: string }): Promise<any>;
+    patch(id: string, patch: Record<string, unknown>, opts?: WriteCondition): Promise<any>;
+    delete(id: string, opts?: WriteCondition): Promise<unknown>;
+    subscribe(cb: (message: any) => void): () => void;
+  };
+  upload(file: Blob, opts?: { filename?: string }): Promise<any>;
+  deleteUpload(id: string): Promise<unknown>;
+  [extra: string]: unknown;
+}
+
+export type CmsErrorCode = "unavailable" | "conflict" | "rate_limited" | "auth" | "too_large" | "invalid" | "http";
+
+export declare class CmsError extends Error {
+  constructor(
+    message: string,
+    options?: {
+      code?: CmsErrorCode;
+      status?: number | null;
+      body?: unknown;
+      retryAfterSec?: number;
+      cause?: unknown;
+    },
+  );
+  readonly code: CmsErrorCode;
+  readonly status: number | null;
+  readonly body: unknown;
+  readonly isConflict: boolean;
+  readonly isUnavailable: boolean;
+  readonly isRateLimited: boolean;
+  readonly isAuthError: boolean;
+  readonly retryAfterSec?: number;
+}
+
+/** Any error thrown by the write helpers carries these flags. */
+export interface TaggedError extends Error {
+  status?: number;
+  isConflict?: boolean;
+  isRateLimited?: boolean;
+  isAuthError?: boolean;
+  isUnavailable?: boolean;
+  retryAfterSec?: number;
+}
+
+export declare function tagError<E>(error: E): E & TaggedError;
+export declare function isConflictError(error: unknown): boolean;
+export declare function setKitshnSdk(sdk: KitshnSdk | null | undefined): void;
+export declare function loadKitshnSdk(): Promise<KitshnSdk | null>;
+export declare function getMe(): Promise<Me>;
+export declare function login(returnTo?: string): Promise<void>;
+export declare function logout(): Promise<void>;
+export declare function conditionOf(opts: WriteCondition | null | undefined): WriteCondition | undefined;
+export declare function conditionForEntry(
+  entry: Pick<KvEntry, "version" | "revision"> | null | undefined,
+): WriteCondition;
+export declare function kvGet<T = unknown>(key: string): Promise<KvEntry<T> | null>;
+export declare function kvSet<T = unknown>(key: string, value: T, opts?: WriteCondition): Promise<KvEntry<T>>;
+export declare function kvDelete(key: string, opts?: WriteCondition): Promise<void>;
+export declare function subscribeKv<T = unknown>(key: string, cb: (entry: KvEntry<T>) => void): () => void;
+export declare function subscribeCollection(name: string, cb: (message: Record<string, unknown>) => void): () => void;
+export declare function fitWithin(
+  width: number,
+  height: number,
+  maxDim: number,
+): { width: number; height: number };
+export declare function prepareImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<PreparedImage>;
+export declare function uploadImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<UploadedImage>;
+export declare function deleteUpload(id: string): Promise<void>;
+export declare function submitCollectionRow(
+  collectionName: string,
+  data: Record<string, unknown>,
+): Promise<SubmitResult>;
+export declare function listCollectionRows<T extends Record<string, unknown> = Record<string, unknown>>(
+  collectionName: string,
+  opts?: ListRowsOptions,
+): Promise<ListRowsResult<T>>;
+export declare function patchCollectionRow<T extends Record<string, unknown> = Record<string, unknown>>(
+  collectionName: string,
+  id: string,
+  patch: Record<string, unknown>,
+  cond?: WriteCondition,
+): Promise<CollectionRow<T>>;
+export declare function deleteCollectionRow(collectionName: string, id: string, cond?: WriteCondition): Promise<void>;

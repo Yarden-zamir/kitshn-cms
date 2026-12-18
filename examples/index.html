@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>kitshn-cms demo</title>
+    <script>
+      if (new URLSearchParams(location.search).get("lang") === "he") {
+        document.documentElement.lang = "he";
+        document.documentElement.dir = "rtl";
+      }
+    </script>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <style>
+      :root { --cms-accent: #2f6f5e; --cms-accent-2: #c8794a; }
+      body { margin: 0; font: 17px/1.6 Georgia, "Times New Roman", serif; color: #2b2622; background: #fbf8f2; }
+      main { max-width: 960px; margin: 0 auto; padding: 0 20px 80px; }
+      .hero { aspect-ratio: 16 / 8; border-radius: 0 0 18px 18px; }
+      .hero img { width: 100%; height: 100%; object-fit: cover; display: block; }
+      h1 { font-size: clamp(30px, 5vw, 48px); line-height: 1.15; margin: 36px 0 12px; }
+      .intro p { margin: 0 0 10px; font-size: 19px; }
+      .banner { margin: 24px 0; padding: 12px 16px; border-radius: 10px; background: #f0e0c8; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+      .grid figure { margin: 0; }
+      .grid img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 10px; display: block; }
+      .grid figcaption { font-size: 14px; color: #6d655d; padding-top: 4px; }
+      .videos { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
+      .videos button { border-radius: 12px; }
+      footer { padding: 32px 20px; text-align: center; color: #6d655d; font-size: 15px; border-top: 1px solid #e6dfd3; }
+      footer a { color: inherit; }
+    </style>
+  </head>
+  <body>
+    <header class="hero" data-slideshow data-interval="5000">
+      <div data-slide><img src="/examples/img/photo1.svg" alt="Workshop at dawn" /></div>
+      <div data-slide><img src="/examples/img/photo2.svg" alt="Olive wood grain" /></div>
+      <div data-slide><img src="/examples/img/photo3.svg" alt="Finished bathtub" /></div>
+    </header>
+    <main>
+      <section lang="en" data-lang-block="en">
+        <h1 data-cms-text="home:en.welcomeTitle">Handmade wood, built to last</h1>
+        <div class="intro" data-cms-paragraphs="home:en.intro">
+          <p>Every piece starts with one tree and one idea.</p>
+          <p>Visit the workshop or send us a note.</p>
+        </div>
+      </section>
+      <section lang="he" dir="rtl" data-lang-block="he">
+        <h1 data-cms-text="home:he.welcomeTitle">עץ בעבודת יד, לכל החיים</h1>
+        <div class="intro" data-cms-paragraphs="home:he.intro">
+          <p>כל פריט מתחיל בעץ אחד ורעיון אחד.</p>
+          <p>בואו לבקר בסדנה או שלחו לנו הודעה.</p>
+        </div>
+      </section>
+      <p class="banner" data-cms-show="site:showBanner" data-cms-text="site:banner">Open studio every Friday</p>
+
+      <h2 data-cms-text="galleries:items[slug=wooden-bathtubs].en.title">Wooden bathtubs</h2>
+      <div class="grid" data-cms-gallery="galleries:items[slug=wooden-bathtubs].photos" data-lightbox-group="tubs">
+        <figure><a href="/examples/img/photo3.svg" data-lightbox-item data-caption="Cedar bathtub, 2025"><img src="/examples/img/photo3.svg" alt="Bathtub" /></a><figcaption>Cedar bathtub, 2025</figcaption></figure>
+        <figure><a href="/examples/img/photo4.svg" data-lightbox-item data-caption="Joinery detail"><img src="/examples/img/photo4.svg" alt="Bathtub detail" /></a><figcaption>Joinery detail</figcaption></figure>
+        <figure><a href="/examples/img/photo5.svg" data-lightbox-item data-caption=""><img src="/examples/img/photo5.svg" alt="Bathroom" /></a><figcaption hidden></figcaption></figure>
+      </div>
+
+      <h2>Videos</h2>
+      <div class="videos" id="videos"></div>
+    </main>
+    <footer>
+      <p>Call <a data-cms-text="site:phone" href="tel:0521234567">052-123-4567</a> · <a data-cms-href="site:instagram" href="https://instagram.com/example">Instagram</a></p>
+      <div data-cms-auth-slot></div>
+    </footer>
+
+    <script type="module">
+      import { hydrateCms } from "/src/hydrate.js";
+      import { initCmsEditor } from "/src/editor.js";
+      import { initLightbox, initSlideshow, initYouTubeFacades } from "/src/widgets.js";
+      import { collections, defaults, sections } from "/examples/cms-config.js";
+
+      const locale = document.documentElement.lang;
+      for (const block of document.querySelectorAll("[data-lang-block]")) block.hidden = block.dataset.langBlock !== locale;
+
+      let slideshow = null;
+      let lastHero = JSON.stringify(defaults.home.hero);
+      let lastVideos = JSON.stringify(defaults.videos.items);
+      function renderHero(store) {
+        const hero = document.querySelector("[data-slideshow]");
+        hero.replaceChildren(
+          ...store.home.hero.map((p) => {
+            const slide = document.createElement("div");
+            slide.dataset.slide = "";
+            const img = Object.assign(document.createElement("img"), { src: p.src, alt: p.alt ?? "" });
+            slide.append(img);
+            return slide;
+          }),
+        );
+        slideshow = initSlideshow(hero);
+      }
+      function renderVideos(store) {
+        document.querySelector("#videos").replaceChildren(
+          ...store.videos.items.map((v) => {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.dataset.ytFacade = v.youtubeId;
+            b.dataset.ytTitle = v[locale]?.title ?? v.en.title;
+            return b;
+          }),
+        );
+        initYouTubeFacades(document);
+      }
+
+      const config = {
+        siteName: "Demo Woodshop",
+        locale,
+        defaults,
+        sections,
+        collections,
+        live: true,
+        onHydrate(store) {
+          // Re-render only what changed, so typing elsewhere keeps the slideshow position.
+          const hero = JSON.stringify(store.home.hero);
+          if (hero !== lastHero) renderHero(store), (lastHero = hero);
+          const videos = JSON.stringify(store.videos.items);
+          if (videos !== lastVideos) renderVideos(store), (lastVideos = videos);
+        },
+      };
+      renderHero(defaults);
+      renderVideos(defaults);
+      initLightbox();
+      await hydrateCms(config);
+      window.cms = await initCmsEditor(config);
+    </script>
+  </body>
+</html>

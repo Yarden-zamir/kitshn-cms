@@ -1,0 +1,225 @@
+import type { DataPath } from "./path.js";
+
+export type Locale = "en" | "he" | (string & {});
+/** A plain string, or one string per locale: `{ en: "Title", he: "כותרת" }`. */
+export type Label = string | { readonly en?: string; readonly he?: string; readonly [locale: string]: string | undefined };
+
+export type FieldType =
+  | "text"
+  | "textarea"
+  | "paragraphs"
+  | "number"
+  | "boolean"
+  | "url"
+  | "select"
+  | "image"
+  | "gallery"
+  | "object"
+  | "bilingual"
+  | "list";
+
+interface BaseField {
+  /** The property this field edits. Only `object` and grouped `bilingual` fields may omit it (children stay at this level). */
+  readonly key?: string;
+  readonly label?: Label;
+  readonly help?: Label;
+  readonly placeholder?: Label;
+  readonly required?: boolean;
+  /** The value of a new item or an empty field. */
+  readonly default?: unknown;
+}
+
+export interface TextField extends BaseField {
+  readonly type: "text";
+  readonly maxLength?: number;
+  /** Text direction of the input, for a field that always holds one language. */
+  readonly dir?: "ltr" | "rtl" | "auto";
+}
+export interface TextareaField extends BaseField {
+  readonly type: "textarea";
+  readonly rows?: number;
+  readonly maxLength?: number;
+  readonly dir?: "ltr" | "rtl" | "auto";
+}
+/** An array of strings, one per paragraph. */
+export interface ParagraphsField extends BaseField {
+  readonly type: "paragraphs";
+  readonly dir?: "ltr" | "rtl" | "auto";
+}
+export interface NumberField extends BaseField {
+  readonly type: "number";
+  readonly min?: number;
+  readonly max?: number;
+  readonly step?: number;
+  /** Shown after the input, such as "₪". */
+  readonly unit?: string;
+}
+export interface BooleanField extends BaseField {
+  readonly type: "boolean";
+}
+export interface UrlField extends BaseField {
+  readonly type: "url";
+}
+export type SelectOption = string | { readonly value: string; readonly label?: Label };
+export interface SelectField extends BaseField {
+  readonly type: "select";
+  readonly options: ReadonlyArray<SelectOption>;
+}
+
+/** A stored photo. `uploadId` is set for photos uploaded through kitshn. */
+export interface ImageValue {
+  src: string;
+  alt?: string;
+  caption?: string;
+  width?: number | null;
+  height?: number | null;
+  uploadId?: string;
+  [extra: string]: unknown;
+}
+
+export interface ImageField extends BaseField {
+  readonly type: "image";
+  /** "object" (default) stores `ImageValue`; "src" stores the URL string only. */
+  readonly valueFormat?: "object" | "src";
+  readonly maxDim?: number;
+  readonly quality?: number;
+}
+export interface GalleryField extends BaseField {
+  readonly type: "gallery";
+  /** Show a caption input per photo. Default true. */
+  readonly captions?: boolean;
+  readonly maxDim?: number;
+  readonly quality?: number;
+}
+export interface ObjectField extends BaseField {
+  readonly type: "object";
+  readonly fields: ReadonlyArray<FieldSchema>;
+  /** Start collapsed in the Studio. */
+  readonly collapsed?: boolean;
+}
+/**
+ * One value per locale. With `fields`, each locale holds an object of those fields (`<key>.en.title`); without a key
+ * the locales live at the current level (`en.title`). Without `fields`, `of` (default text) is edited once per
+ * locale (`<key>.en`).
+ */
+export interface BilingualField extends BaseField {
+  readonly type: "bilingual";
+  readonly fields?: ReadonlyArray<FieldSchema>;
+  readonly of?: Exclude<FieldSchema, ObjectField | BilingualField | ListField>;
+  readonly locales?: ReadonlyArray<Locale>;
+  /** "columns" places locales side by side on wide screens (default); "tabs" always shows one. */
+  readonly layout?: "columns" | "tabs";
+}
+export interface ListField extends BaseField {
+  readonly type: "list";
+  readonly fields: ReadonlyArray<FieldSchema>;
+  /** A new item. A function runs per added item. */
+  readonly defaultItem?: Record<string, unknown> | (() => Record<string, unknown>);
+  /** A path in the item (`{locale}` is replaced by the editor locale) or a function that names an item. */
+  readonly itemLabel?: string | ((item: any, index: number, locale: Locale) => string);
+  /** A path in the item that holds a thumbnail image. */
+  readonly itemImage?: string;
+  /** The singular noun for buttons, such as "Tour". */
+  readonly itemNoun?: Label;
+  /** A key kept unique on duplicate (default "slug" or "id" when present). */
+  readonly uniqueKey?: string;
+}
+
+export type FieldSchema =
+  | TextField
+  | TextareaField
+  | ParagraphsField
+  | NumberField
+  | BooleanField
+  | UrlField
+  | SelectField
+  | ImageField
+  | GalleryField
+  | ObjectField
+  | BilingualField
+  | ListField;
+
+export interface SectionSchema {
+  /** Also the KV key suffix: `cms-sec-<id>`. Letters, digits, "-" and "_". */
+  readonly id: string;
+  readonly label?: Label;
+  readonly description?: Label;
+  /** The page where this section appears, for the "View on page" link. */
+  readonly page?: string;
+  readonly fields: ReadonlyArray<FieldSchema>;
+}
+
+export interface CollectionFieldSchema {
+  readonly key: string;
+  readonly label?: Label;
+  /** How the inbox shows the value. "items" parses a JSON array of order lines. */
+  readonly format?: "text" | "email" | "phone" | "date" | "items" | "multiline";
+}
+
+export interface CollectionSchema {
+  /** The Active Site collection name. */
+  readonly name: string;
+  readonly label?: Label;
+  /** The data field that holds the status. Default "status". */
+  readonly statusField?: string;
+  readonly statuses?: ReadonlyArray<string>;
+  /** Fields in display order. Default: every data field. */
+  readonly fields?: ReadonlyArray<CollectionFieldSchema>;
+  readonly nameField?: string;
+  readonly emailField?: string;
+  readonly phoneField?: string;
+  readonly messageField?: string;
+  /** A JSON string or array of order lines (`[{ name, qty, price }]`). Default "itemsJson". */
+  readonly itemsField?: string;
+  /** Subject line of email replies. */
+  readonly replySubject?: Label;
+}
+
+export declare const FIELD_TYPES: ReadonlyArray<FieldType>;
+export declare const DEFAULT_LOCALES: ReadonlyArray<Locale>;
+export declare function labelOf(label: Label | null | undefined, locale?: Locale): string;
+export declare function humanize(key: string | null | undefined): string;
+export declare function fieldLabel(field: { label?: Label; key?: string }, locale?: Locale): string;
+export declare function localesOf(
+  field: { locales?: ReadonlyArray<Locale> },
+  config?: { locales?: ReadonlyArray<Locale> } | null,
+): ReadonlyArray<Locale>;
+export declare function defaultForField(field: FieldSchema, config?: { locales?: ReadonlyArray<Locale> }): unknown;
+export declare function defaultsForFields(
+  fields: ReadonlyArray<FieldSchema>,
+  config?: { locales?: ReadonlyArray<Locale> },
+): Record<string, unknown>;
+export declare function defaultItemFor(field: ListField, config?: { locales?: ReadonlyArray<Locale> }): Record<string, unknown>;
+export declare function itemLabel(field: ListField, item: unknown, index: number, locale?: Locale): string;
+export declare function validateSchema(config: {
+  sections?: ReadonlyArray<SectionSchema>;
+  collections?: ReadonlyArray<CollectionSchema>;
+}): string[];
+
+export interface ValueProblem {
+  readonly path: string;
+  /** A stable code: "required", "too-long", "invalid-url", "expected-number", ... */
+  readonly message: string;
+}
+export declare function validateValue(
+  field: FieldSchema,
+  value: unknown,
+  path?: string,
+  config?: { locales?: ReadonlyArray<Locale> },
+): ValueProblem[];
+export declare function validateFields(
+  fields: ReadonlyArray<FieldSchema>,
+  data: unknown,
+  basePath?: string,
+  config?: { locales?: ReadonlyArray<Locale> },
+): ValueProblem[];
+export declare function validateSection(
+  section: SectionSchema,
+  data: unknown,
+  config?: { locales?: ReadonlyArray<Locale> },
+): ValueProblem[];
+export declare function fieldAtPath(
+  config: { sections?: ReadonlyArray<SectionSchema>; locales?: ReadonlyArray<Locale> },
+  sectionId: string,
+  path: DataPath,
+): (FieldSchema & { readonly locale?: Locale }) | { readonly type: "object"; readonly fields: ReadonlyArray<FieldSchema>; readonly label?: Label; readonly key?: string } | null;

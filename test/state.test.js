@@ -1,0 +1,140 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+  BACKUP_FORMAT,
+  canRedo,
+  canUndo,
+  changeCount,
+  changesForSave,
+  createBackup,
+  createEditorState,
+  createEditorStore,
+  dirtySections,
+  editorReducer,
+  HISTORY_LIMIT,
+  isDirty,
+  parseBackup,
+} from "../src/state.js";
+
+const defaults = { home: { title: "Built-in", body: ["a"] }, site: { phone: "1" } };
+const base = { home: { title: "Published", body: ["a"] }, site: { phone: "1" } };
+const reduce = (state, ...actions) => actions.reduce(editorReducer, state);
+
+test("set edits the draft immutably and marks the section dirty", () => {
+  const s0 = createEditorState({ base, defaults });
+  assert.equal(isDirty(s0), false);
+  const s1 = editorReducer(s0, { type: "set", sectionId: "home", path: "title", value: "Draft" });
+  assert.equal(s1.current.home.title, "Draft");
+  assert.equal(s0.current.home.title, "Published");
+  assert.equal(s1.current.site, s0.current.site, "untouched sections shared");
+  assert.deepEqual(dirtySections(s1), ["home"]);
+  assert.equal(changeCount(s1), 1);
+  assert.ok(canUndo(s1));
+  assert.ok(!canRedo(s1));
+  assert.equal(editorReducer(s1, { type: "set", sectionId: "home", path: "title", value: "Draft" }), s1, "same value is a no-op");
+});
+
+test("undo and redo walk history; a new edit clears redo", () => {
+  let s = createEditorState({ base, defaults });
+  s = reduce(s, { type: "set", sectionId: "home", path: "title", value: "A" }, { type: "set", sectionId: "home", path: "body[1]", value: "b" });
+  assert.deepEqual(s.current.home.body, ["a", "b"]);
+  s = editorReducer(s, { type: "undo" });
+  assert.deepEqual(s.current.home.body, ["a"]);
+  assert.equal(s.current.home.title, "A");
+  s = editorReducer(s, { type: "undo" });
+  assert.equal(s.current.home.title, "Published");
+  assert.equal(isDirty(s), false, "undo back to published is clean");
+  assert.ok(!canUndo(s));
+  s = editorReducer(s, { type: "redo" });
+  assert.equal(s.current.home.title, "A");
+  s = editorReducer(s, { type: "set", sectionId: "site", path: "phone", value: "2" });
+  assert.ok(!canRedo(s));
+  assert.equal(editorReducer(createEditorState({ base }), { type: "undo" }).past.length, 0);
+});
+
+test("typing with one coalesce key is one undo step; break-coalesce starts a new one", () => {
+  let s = createEditorState({ base, defaults });
+  for (const v of ["P", "Pu", "Pub"]) s = editorReducer(s, { type: "set", sectionId: "home", path: "title", value: v, coalesceKey: "home:title" });
+  assert.equal(s.past.length, 1);
+  s = editorReducer(s, { type: "break-coalesce" });
+  s = editorReducer(s, { type: "set", sectionId: "home", path: "title", value: "Pubs", coalesceKey: "home:title" });
+  assert.equal(s.past.length, 2);
+  s = editorReducer(s, { type: "undo" });
+  assert.equal(s.current.home.title, "Pub");
+});
+
+test("history is capped", () => {
+  let s = createEditorState({ base, defaults });
+  for (let i = 0; i < HISTORY_LIMIT + 20; i++) s = editorReducer(s, { type: "set", sectionId: "site", path: "phone", value: String(i) });
+  assert.equal(s.past.length, HISTORY_LIMIT);
+});
+
+test("reset-section restores defaults and deletes the stored override on save", () => {
+  let s = createEditorState({ base, defaults });
+  s = editorReducer(s, { type: "reset-section", sectionId: "home" });
+  assert.deepEqual(s.current.home, defaults.home);
+  assert.notEqual(s.current.home, defaults.home, "defaults are copied");
+  assert.deepEqual(changesForSave(s), [{ sectionId: "home", reset: true }]);
+  assert.equal(changeCount(s), 1);
+
+  // Editing after a reset stores the edit instead.
+  const edited = editorReducer(s, { type: "set", sectionId: "home", path: "title", value: "X" });
+  assert.deepEqual(changesForSave(edited), [{ sectionId: "home", value: { title: "X", body: ["a"] } }]);
+
+  // Undo brings back the published value and cancels the reset.
+  const undone = editorReducer(s, { type: "undo" });
+  assert.deepEqual(changesForSave(undone), []);
+
+  // A section with no stored override only edits the draft.
+  const plain = editorReducer(createEditorState({ base, defaults }), { type: "reset-section", sectionId: "home", hasOverride: false });
+  assert.deepEqual(plain.resets, []);
+  assert.deepEqual(changesForSave(plain), [{ sectionId: "home", value: defaults.home }]);
+});
+
+test("discard, saved, load and import", () => {
+  let s = createEditorState({ base, defaults });
+  s = editorReducer(s, { type: "set", sectionId: "home", path: "title", value: "Draft" });
+  const discarded = editorReducer(s, { type: "discard" });
+  assert.equal(discarded.current, base);
+  assert.equal(isDirty(discarded), false);
+
+  s = editorReducer(s, { type: "set", sectionId: "site", path: "phone", value: "9" });
+  const saved = editorReducer(s, { type: "saved", sectionIds: ["home"] });
+  assert.deepEqual(dirtySections(saved), ["site"]);
+  assert.equal(saved.base.home.title, "Draft");
+  assert.equal(saved.past.length, 0);
+
+  const loaded = editorReducer(saved, { type: "load", base: { home: { title: "Remote" } } });
+  assert.equal(loaded.current.home.title, "Remote");
+  assert.equal(isDirty(loaded), false);
+
+  const imported = editorReducer(createEditorState({ base, defaults }), { type: "import", sections: { home: { title: "Imported" }, site: { phone: "1" } } });
+  assert.deepEqual(dirtySections(imported), ["home"]);
+  assert.equal(editorReducer(imported, { type: "undo" }).current.home.title, "Published");
+});
+
+test("createEditorStore notifies subscribers only on change", () => {
+  const store = createEditorStore({ base, defaults });
+  const seen = [];
+  const stop = store.subscribe((state, action) => seen.push(action.type));
+  store.dispatch({ type: "undo" });
+  store.dispatch({ type: "set", sectionId: "home", path: "title", value: "X" });
+  store.dispatch({ type: "unknown" });
+  stop();
+  store.dispatch({ type: "undo" });
+  assert.deepEqual(seen, ["set"]);
+  assert.equal(store.getState().current.home.title, "Published");
+});
+
+test("backups round-trip and reject other files", () => {
+  const backup = createBackup(base, { siteName: "Noam" });
+  assert.equal(backup.format, BACKUP_FORMAT);
+  assert.equal(backup.site, "Noam");
+  const text = JSON.stringify({ ...backup, sections: { ...backup.sections, stranger: {} } });
+  const parsed = parseBackup(text, { defaults });
+  assert.deepEqual(parsed.sections, base);
+  assert.deepEqual(parsed.ignored, ["stranger"]);
+  assert.throws(() => parseBackup("{nope", {}), (e) => e.code === "invalid-backup");
+  assert.throws(() => parseBackup({ format: "other", sections: {} }), (e) => e.code === "invalid-backup");
+});

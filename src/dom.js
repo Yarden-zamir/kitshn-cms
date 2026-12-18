@@ -1,0 +1,172 @@
+// Small DOM helpers for the editor UI.
+
+import { icon } from "./widgets.js";
+
+/**
+ * Creates an element. Props: `class`, `text`, `html` is not supported (no innerHTML anywhere), `on<Event>` handlers,
+ * `dataset`, `style` (object), `attrs` (object) and boolean or string DOM properties. Children may be strings,
+ * nodes, arrays, or null/false/undefined (skipped).
+ */
+export function h(tag, props = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(props ?? {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === "class") el.className = Array.isArray(value) ? value.filter(Boolean).join(" ") : value;
+    else if (key === "text") el.textContent = String(value);
+    else if (key === "dataset") Object.assign(el.dataset, value);
+    else if (key === "style") Object.assign(el.style, value);
+    else if (key === "value") el.value = String(value);
+    else if (key === "attrs") for (const [k, v] of Object.entries(value)) v !== undefined && v !== null && v !== false && el.setAttribute(k, v === true ? "" : String(v));
+    else if (key.startsWith("on") && typeof value === "function") el.addEventListener(key.slice(2).toLowerCase(), value);
+    else if (key in el && typeof value !== "string") el[key] = value;
+    else el.setAttribute(key, value === true ? "" : String(value));
+  }
+  append(el, children);
+  return el;
+}
+
+function append(el, children) {
+  for (const child of children) {
+    if (child === null || child === undefined || child === false) continue;
+    if (Array.isArray(child)) append(el, child);
+    else el.append(child instanceof Node ? child : String(child));
+  }
+}
+
+/** A button with an optional icon and a visible or hidden label. */
+export function btn(label, onClick, opts = {}) {
+  const b = h("button", {
+    type: "button",
+    class: ["kcms-btn", opts.variant && `kcms-btn-${opts.variant}`, opts.iconOnly && "kcms-btn-icon", opts.class],
+    title: opts.title ?? (opts.iconOnly ? label : undefined),
+    attrs: { "aria-label": opts.iconOnly ? label : undefined, ...(opts.attrs ?? {}) },
+    disabled: opts.disabled,
+    onClick,
+  });
+  if (opts.icon) b.append(typeof opts.icon === "string" ? uiIcon(opts.icon) : opts.icon);
+  if (!opts.iconOnly) b.append(h("span", { class: "kcms-btn-label", text: label }));
+  return b;
+}
+
+const UI_ICONS = {
+  lock: "M7 11V8a5 5 0 0110 0v3M5.5 11h13v9.5h-13z",
+  pencil: "M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4",
+  studio: "M4 5h16v14H4zM9 5v14",
+  inbox: "M4 13l2.5-8h11L20 13v6H4zM4 13h5l1 2h4l1-2h5",
+  logout: "M10 5H5v14h5M14 8l4 4-4 4M18 12H9",
+  undo: "M9 7L4 12l5 5M4 12h11a5 5 0 010 10h-2",
+  redo: "M15 7l5 5-5 5M20 12H9a5 5 0 000 10h2",
+  close: "M6 6l12 12M18 6L6 18",
+  plus: "M12 5v14M5 12h14",
+  up: "M12 19V5M6 11l6-6 6 6",
+  down: "M12 5v14M6 13l6 6 6-6",
+  start: "M15 6l-6 6 6 6",
+  end: "M9 6l6 6-6 6",
+  trash: "M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13",
+  copy: "M8 8h11v12H8zM5 16V4h11",
+  star: "M12 4l2.5 5 5.5.8-4 3.9.9 5.5L12 16.6 7.1 19.2l.9-5.5-4-3.9 5.5-.8z",
+  upload: "M12 16V4M7 9l5-5 5 5M5 20h14",
+  download: "M12 4v12M7 11l5 5 5-5M5 20h14",
+  refresh: "M20 11a8 8 0 10-2.3 5.7M20 5v6h-6",
+  gear: "M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-1-3-2.2.2-1.3-1.3L16.7 4.7 14 3.6 13 5.6h-2l-1-2-2.7 1.1.2 2.2L6.2 8.2 4 8l-1 3 2 1v0l-2 1 1 3 2.2-.2 1.3 1.3-.2 2.2 2.7 1.1 1-2h2l1 2 2.7-1.1-.2-2.2 1.3-1.3 2.2.2 1-3z",
+  external: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
+  mail: "M4 6h16v12H4zM4 7l8 6 8-6",
+  chat: "M5 19l1.3-3.6A7.5 7.5 0 1112 19.5a7.6 7.6 0 01-3.4-.8z",
+  image: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9.5a1 1 0 100-.01",
+  search: "M10.5 4a6.5 6.5 0 104.2 11.5L20 20.8",
+  check: "M5 12.5l4.5 4.5L19 7",
+};
+
+/** An editor icon by name. */
+export const uiIcon = (name, size = 18) => icon(document, UI_ICONS[name] ?? name, size);
+
+/** A modal confirmation inside host. Resolves to the chosen option value, or null on cancel/Escape. */
+export function confirmDialog(host, { title, message, choices, cancelLabel }) {
+  return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const done = (value) => {
+      overlay.remove();
+      document.removeEventListener("keydown", onKey, true);
+      if (opener && typeof opener.focus === "function") opener.focus();
+      resolve(value);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        done(null);
+      } else if (e.key === "Tab") {
+        const buttons = [...dialog.querySelectorAll("button")];
+        const i = buttons.indexOf(document.activeElement);
+        e.preventDefault();
+        buttons[(i + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length].focus();
+      }
+    };
+    const buttons = (choices ?? [{ label: "OK", value: true, variant: "primary" }]).map((c) =>
+      btn(c.label, () => done(c.value), { variant: c.variant ?? "ghost" }),
+    );
+    const dialog = h(
+      "div",
+      { class: "kcms-dialog", role: "alertdialog", attrs: { "aria-modal": "true", "aria-label": title ?? message } },
+      title && h("h2", { class: "kcms-dialog-title", text: title }),
+      h("p", { class: "kcms-dialog-text", text: message }),
+      h("div", { class: "kcms-dialog-actions" }, cancelLabel && btn(cancelLabel, () => done(null), { variant: "ghost" }), buttons),
+    );
+    const overlay = h("div", { class: "kcms-dialog-overlay", onClick: (e) => e.target === overlay && done(null) }, dialog);
+    host.append(overlay);
+    document.addEventListener("keydown", onKey, true);
+    (buttons[buttons.length - 1] ?? dialog).focus();
+  });
+}
+
+/** A transient message in the corner of host. */
+export function toast(host, message, kind = "info", ms = 3200) {
+  let stack = host.querySelector(":scope > .kcms-toasts");
+  if (!stack) {
+    stack = h("div", { class: "kcms-toasts", attrs: { "aria-live": "polite" } });
+    host.append(stack);
+  }
+  const el = h("div", { class: ["kcms-toast", `kcms-toast-${kind}`], role: kind === "error" ? "alert" : "status", text: message });
+  stack.append(el);
+  setTimeout(() => el.remove(), ms);
+  return el;
+}
+
+/** Saves a JSON value as a file download. */
+export function downloadJson(filename, data) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = h("a", { href: url, download: filename });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** Opens the file picker. Resolves to the chosen files (empty when cancelled). */
+export function pickFiles({ accept = "image/*", multiple = false } = {}) {
+  return new Promise((resolve) => {
+    const input = h("input", { type: "file", accept, multiple, style: { display: "none" } });
+    input.addEventListener("change", () => {
+      resolve([...(input.files ?? [])]);
+      input.remove();
+    });
+    input.addEventListener("cancel", () => {
+      resolve([]);
+      input.remove();
+    });
+    document.body.append(input);
+    input.click();
+  });
+}
+
+/** Grows a textarea to fit its text. */
+export function autosize(textarea) {
+  const fit = () => {
+    textarea.style.height = "auto";
+    textarea.style.height = `${Math.min(textarea.scrollHeight + 2, 640)}px`;
+  };
+  textarea.addEventListener("input", fit);
+  requestAnimationFrame(fit);
+  return textarea;
+}
