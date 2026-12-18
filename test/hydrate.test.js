@@ -14,6 +14,7 @@ import {
   normalizeManifest,
   parseRef,
   resolveRef,
+  sanitizeUrl,
   saveCmsSections,
   sectionKey,
 } from "../src/hydrate.js";
@@ -32,8 +33,10 @@ const defaults = {
 };
 
 test("normalizeManifest, sectionKey, parseRef, localize", () => {
-  assert.deepEqual(normalizeManifest(null), { version: 0, updatedAt: null, sections: [] });
-  assert.deepEqual(normalizeManifest({ version: 3, updatedAt: "t", sections: ["a", "a", 4, ""] }), { version: 3, updatedAt: "t", sections: ["a"] });
+  assert.deepEqual(normalizeManifest(null), { version: 0, updatedAt: null, sections: {} });
+  // A legacy manifest lists ids; each maps to its legacy key.
+  assert.deepEqual(normalizeManifest({ version: 3, updatedAt: "t", sections: ["a", "a", 4, ""] }), { version: 3, updatedAt: "t", sections: { a: "cms-sec-a" } });
+  assert.deepEqual(normalizeManifest({ version: 4, sections: { a: "cms-sec-a-x1", b: 3, "": "k" } }), { version: 4, updatedAt: null, sections: { a: "cms-sec-a-x1" } });
   assert.equal(sectionKey("home"), "cms-sec-home");
   assert.deepEqual(parseRef("galleries:items[slug=x].photos"), { sectionId: "galleries", path: "items[slug=x].photos" });
   assert.deepEqual(parseRef("site"), { sectionId: "site", path: "" });
@@ -50,6 +53,7 @@ test("no manifest: one KV read and the defaults", async () => {
   assert.deepEqual(sdk.calls, [["kv.get", MANIFEST_KEY]]);
   assert.equal(result.hasOverrides, false);
   assert.equal(result.available, true);
+  assert.deepEqual(result.storage, { kind: "kv" });
   assert.deepEqual(result.store, defaults);
   assert.notEqual(result.store.home, defaults.home, "store is a copy");
   assert.equal(result.getValue("home", "en.welcomeTitle"), "Welcome");
@@ -62,7 +66,7 @@ test("no backend: defaults, available false, no throw", async () => {
   assert.deepEqual(result.store, defaults);
 });
 
-test("manifest lists sections: only those are fetched and merged over defaults", async () => {
+test("a legacy manifest (sections: [ids]) still reads its cms-sec-<id> keys", async () => {
   const sdk = createMockSdk();
   seed(sdk, MANIFEST_KEY, { version: 2, updatedAt: "2026-12-01T00:00:00Z", sections: ["home"] });
   seed(sdk, sectionKey("home"), { en: { welcomeTitle: "Hello there" }, extra: true });
@@ -76,20 +80,24 @@ test("manifest lists sections: only those are fetched and merged over defaults",
   assert.equal(result.store.home.extra, true);
   assert.equal(result.store.site.phone, "050-0000000", "unlisted key is ignored");
   assert.equal(result.manifest.version, 2);
+  assert.deepEqual(result.manifest.sections, { home: "cms-sec-home" });
   assert.match(result.manifestRevision, /^r/);
   assert.match(result.revisions.home, /^r/);
 });
 
-test("allSections reads every configured key's revision but merges only listed ones", async () => {
+test("allSections reports every configured section but reads only the named entries", async () => {
   const sdk = createMockSdk();
-  seed(sdk, MANIFEST_KEY, { version: 1, sections: [] });
+  seed(sdk, MANIFEST_KEY, { version: 1, sections: { home: "cms-sec-home-k1" } });
+  seed(sdk, "cms-sec-home-k1", { en: { welcomeTitle: "Named" } });
   seed(sdk, sectionKey("site"), { phone: "orphan" });
   setKitshnSdk(sdk);
   const result = await loadCmsStore({ defaults, sections: [{ id: "extra", fields: [] }] }, { allSections: true });
-  assert.deepEqual(new Set(sdk.calls.slice(1).map((c) => c[1])), new Set(["cms-sec-home", "cms-sec-galleries", "cms-sec-site", "cms-sec-extra"]));
-  assert.equal(result.versions.site, 1);
-  assert.match(result.revisions.site, /^r/);
-  assert.equal(result.versions.home, 0);
+  assert.deepEqual(sdk.calls.slice(1).map((c) => c[1]), ["cms-sec-home-k1"]);
+  assert.equal(result.versions.home, 1);
+  assert.equal(result.versions.site, 0);
+  assert.equal(result.versions.extra, 0);
+  assert.equal(result.revisions.site, null);
+  assert.equal(result.store.home.en.welcomeTitle, "Named");
   assert.equal(result.store.site.phone, "050-0000000");
 });
 
@@ -109,10 +117,11 @@ test("mergeStore keeps sections without defaults", () => {
   assert.deepEqual(mergeStore({ a: { x: 1 } }, { b: { y: 2 } }), { a: { x: 1 }, b: { y: 2 } });
 });
 
-test("saveCmsSections writes sections, then the manifest, with revisions", async () => {
+test("saveCmsSections (KV): new immutable keys, one manifest swap, then the old keys go", async () => {
   const sdk = createMockSdk();
-  seed(sdk, MANIFEST_KEY, { version: 4, sections: ["site"] });
+  seed(sdk, MANIFEST_KEY, { version: 4, sections: ["site", "galleries"] });
   seed(sdk, sectionKey("site"), { phone: "1" });
+  seed(sdk, sectionKey("galleries"), { items: [] });
   setKitshnSdk(sdk);
   const meta = await loadCmsStore({ defaults }, { allSections: true });
   sdk.calls.length = 0;
@@ -123,41 +132,52 @@ test("saveCmsSections writes sections, then the manifest, with revisions", async
     ],
     meta,
   );
+  const homeKey = saved.manifest.sections.home;
+  assert.match(homeKey, /^cms-sec-home-[a-z0-9]+-[a-z0-9]+$/);
   assert.deepEqual(
-    sdk.calls.map((c) => [c[0], c[1], Object.keys(c[2] ?? {})[0]]),
+    sdk.calls.map((c) => [c[0], c[1], c[2] && Object.keys(c[2])[0]]),
     [
-      ["kv.set", "cms-sec-home", "ifVersion"],
-      ["kv.delete", "cms-sec-site", "ifRevision"],
+      ["kv.set", homeKey, "ifVersion"],
       ["kv.set", MANIFEST_KEY, "ifRevision"],
+      ["kv.delete", "cms-sec-site", undefined],
     ],
   );
-  assert.deepEqual(saved.manifest.sections, ["home"]);
+  assert.deepEqual(sdk.calls[0][2], { ifVersion: 0 }, "a section key is create-only");
+  assert.deepEqual(saved.manifest.sections, { galleries: "cms-sec-galleries", home: homeKey }, "an untouched legacy key stays named");
   assert.equal(saved.manifest.version, 5);
   assert.deepEqual(saved.written, ["home", "site"]);
+  assert.deepEqual(saved.retired, ["cms-sec-site"]);
+  assert.deepEqual(saved.cleanupFailed, []);
   assert.equal(saved.versions.site, 0);
   assert.equal(sdk.kvStore.get(MANIFEST_KEY).revision, saved.manifestRevision);
+  assert.equal(sdk.kvStore.has("cms-sec-site"), false);
 
-  // The saved meta is enough for the next publish.
-  await saveCmsSections([{ sectionId: "home", value: { en: { welcomeTitle: "Newer" } } }], saved);
-  assert.equal(sdk.kvStore.get("cms-sec-home").value.en.welcomeTitle, "Newer");
+  // The saved meta is enough for the next publish, which retires the previous home entry.
+  const again = await saveCmsSections([{ sectionId: "home", value: { en: { welcomeTitle: "Newer" } } }], saved);
+  assert.notEqual(again.manifest.sections.home, homeKey);
+  assert.equal(sdk.kvStore.has(homeKey), false);
+  assert.equal(sdk.kvStore.get(again.manifest.sections.home).value.en.welcomeTitle, "Newer");
 
   const reread = await loadCmsStore({ defaults });
   assert.equal(reread.store.home.en.welcomeTitle, "Newer");
   assert.equal(reread.store.site.phone, "050-0000000");
 });
 
-test("saveCmsSections reports a conflict with the progress so far", async () => {
+test("saveCmsSections reports a conflict and leaves the published manifest untouched", async () => {
   const sdk = createMockSdk();
   setKitshnSdk(sdk);
   const meta = await loadCmsStore({ defaults }, { allSections: true });
   // Another editor publishes first.
-  seed(sdk, MANIFEST_KEY, { version: 1, sections: [] });
+  seed(sdk, MANIFEST_KEY, { version: 1, sections: {} });
+  const before = sdk.kvStore.get(MANIFEST_KEY);
   await assert.rejects(saveCmsSections([{ sectionId: "home", value: { a: 1 } }], meta), (e) => {
     assert.equal(e.isConflict, true);
-    assert.deepEqual(e.savedMeta.written, ["home"]);
-    assert.equal(e.savedMeta.versions.home, 1);
+    assert.deepEqual(e.savedMeta.written, []);
+    assert.deepEqual(e.orphaned, []);
     return true;
   });
+  assert.equal(sdk.kvStore.get(MANIFEST_KEY), before);
+  assert.deepEqual([...sdk.kvStore.keys()], [MANIFEST_KEY], "the refused publish removed its new entry");
 });
 
 test("saveCmsSections refuses a section over the size limit before writing", async () => {
@@ -337,4 +357,110 @@ test("hydrateCms with live follows manifest changes unless a draft is open", asy
   assert.equal(h1.textContent, "From another tab", "a draft is never overwritten");
   assert.equal(runtime.stale, true);
   runtime.stop();
+});
+
+test("sanitizeUrl allows paths, fragments and http(s); mailto/tel only for links", () => {
+  for (const ok of ["/images/a.webp", "/_kitshn/uploads/abc", "https://instagram.com/x", "http://example.com/a?b#c", "#contact", "./a.jpg", "../b.jpg", "  /trimmed.jpg  "])
+    assert.equal(sanitizeUrl(ok), ok.trim(), ok);
+  for (const link of ["mailto:owner@example.com", "tel:+972500000000", "MAILTO:x@y"]) {
+    assert.equal(sanitizeUrl(link, { allowMailTel: true }), link, link);
+    assert.equal(sanitizeUrl(link), null, `${link} is not an image source`);
+  }
+  const bad = [
+    "javascript:alert(1)",
+    " JavaScript:alert(1)",
+    "java\tscript:alert(1)",
+    "javascript\n:alert(1)",
+    "vbscript:msgbox(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "data:image/svg+xml;base64,AAAA",
+    "blob:https://x/y",
+    "//evil.com/a.jpg",
+    "/\\evil.com",
+    "\\\\evil.com",
+    "https:evil.com",
+    "https:///x",
+    "ftp://x/y",
+    "images/a.jpg",
+    "/a\u0000b",
+    "/a\u2028b",
+    "",
+    "   ",
+    null,
+    42,
+    { src: "/a.jpg" },
+  ];
+  for (const url of bad) {
+    assert.equal(sanitizeUrl(url), null, JSON.stringify(url));
+    assert.equal(sanitizeUrl(url, { allowMailTel: true }), null, JSON.stringify(url));
+  }
+});
+
+test("applyCmsToDom refuses unsafe URLs in links, images and galleries and keeps the built-in markup", () => {
+  const p = page();
+  const store = {
+    home: { hero: { src: "javascript:alert(1)", alt: "x" } },
+    site: { instagram: "javascript:alert(document.cookie)" },
+    galleries: {
+      items: [
+        {
+          slug: "wooden-bathtubs",
+          photos: [
+            { src: "data:text/html,<script>alert(1)</script>" },
+            "//evil.com/x.jpg",
+            { src: "mailto:a@b.c" },
+            { src: "/_kitshn/uploads/ok", alt: "Safe" },
+          ],
+        },
+      ],
+    },
+  };
+  applyCmsToDom(store, {}, p.doc);
+  assert.equal(p.heroImg.getAttribute("src"), "/old.jpg");
+  assert.equal(p.heroImg.getAttribute("alt"), "Old", "a refused image changes nothing");
+  assert.equal(p.link.getAttribute("href"), "#");
+  assert.equal(p.gallery.children.length, 1, "only the safe photo renders");
+  assert.equal(p.gallery.children[0].querySelector("img").getAttribute("src"), "/_kitshn/uploads/ok");
+  assert.equal(p.gallery.children[0].querySelector("a").getAttribute("href"), "/_kitshn/uploads/ok");
+
+  applyCmsToDom({ site: { instagram: "mailto:owner@example.com" }, home: { hero: "tel:+1" } }, {}, p.doc);
+  assert.equal(p.link.getAttribute("href"), "mailto:owner@example.com", "links may be mailto:");
+  assert.equal(p.heroImg.getAttribute("src"), "/old.jpg", "images may not be tel:");
+});
+
+test("hydrateCms opens no live socket by default, nor for visitors with live: true", async () => {
+  const sdk = createMockSdk({ me: { signedIn: false, canView: true, canControl: false } });
+  seed(sdk, MANIFEST_KEY, { version: 1, sections: {} });
+  setKitshnSdk(sdk);
+  const doc = new FakeDocument();
+  const subscribes = () => sdk.calls.filter((c) => c[0].endsWith("subscribe")).length;
+
+  await hydrateCms({ defaults, root: doc });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subscribes(), 0, "default config");
+  assert.equal(sdk.calls.some((c) => c[0] === "me"), false, "no me() call either");
+
+  await hydrateCms({ defaults, root: doc, live: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subscribes(), 0, "anonymous visitor with live: true");
+
+  sdk.setMe({ signedIn: true, canView: true, canUse: true, canControl: false, name: "Member" });
+  await hydrateCms({ defaults, root: doc, live: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subscribes(), 0, "a signed-in member without control");
+
+  sdk.setMe({ signedIn: true, canView: true, canUse: true, canControl: true, name: "Owner" });
+  const off = await hydrateCms({ defaults, root: doc });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subscribes(), 0, "an editor without live: true");
+  off.startLive();
+  off.startLive();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subscribes(), 1, "explicit opt-in subscribes once");
+  off.stop();
+
+  const editor = await hydrateCms({ defaults, root: doc, live: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(subscribes(), 2, "an editor with live: true");
+  editor.stop();
 });

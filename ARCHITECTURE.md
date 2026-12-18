@@ -6,15 +6,16 @@ A lightweight, zero-dependency, schema-driven CMS core and interactive site runt
 
 - **Zero external runtime dependencies**: Pure modern ESM JavaScript (`.js`) with complete hand-authored TypeScript declarations (`.d.ts`) so consumer repos can install directly via `"kitshn-cms": "github:Yarden-zamir/kitshn-cms#<sha>"` and run `npm ci && npm run build` with zero post-install build step.
 - **Same core system across every site**:
-  1. `kitshn-cms/client` — Runtime bridge to `/_kitshn/sdk.js` (`getMe`, `login`, `logout`, KV `get/set/delete` with `ifRevision` optimistic concurrency, R2 `uploadImage` with client-side resize/WebP compression, `collection` submit/list/patch/delete with 429 rate-limit handling, and graceful offline/preview fallback).
+  1. `kitshn-cms/client` — Runtime bridge to `/_kitshn/sdk.js` (`getMe`, `login`, `logout`, KV `get/set/delete` with `ifRevision` optimistic concurrency, R2 `uploadImage` with client-side resize/WebP compression, `collection` get/add/list/patch/delete with 429 rate-limit handling, recoverable public submissions through `prepareAdd`/`submit`/`addStatus`, and graceful offline/preview fallback).
   2. `kitshn-cms/widgets` — Shared zero-dependency interactive UI primitives:
      - `initSlideshow(root)` — Crossfade hero slideshow with arrows, dots, swipe, pause-on-hover, keyboard, `prefers-reduced-motion`.
      - `initLightbox(options)` — Full-screen accessible photo lightbox with keyboard nav (`←`/`→`/`Esc`), touch swipe, zoom toggle (great for scanned letters & craftsmanship details), image counter, captions, and dynamic re-binding after live CMS edits.
      - `initYouTubeFacades(root)` — Lazy YouTube thumbnail cards that hydrate `youtube-nocookie.com` iframes only on click.
   3. `kitshn-cms/hydrate` — Live Content Hydrator (`hydrateCms(config)`):
-     - Loads published overrides from kitshn KV (`cms-manifest` + per-section keys `cms-sec-<sectionId>`, keeping every key well below kitshn's 256 KiB KV limit).
+     - Loads published overrides from a `control`-only `cms` collection or from KV (`config.storage`): one manifest that maps each section to an immutable entry, each well below kitshn's 256 KiB value limit.
      - Merges overrides over the site's static baseline data (`deepMerge`: objects merge, arrays replace) and patches the live DOM cleanly via declarative attributes (`data-cms-text`, `data-cms-paragraphs`, `data-cms-image`, `data-cms-href`, `data-cms-gallery`, `data-cms-show`, `data-cms-list` with `data-cms-renderer`) plus optional callbacks (`onHydrate`, `renderGallery`, `renderers`) for complex structures (e.g., Shop products, Home cards, Tour lists, FAQs).
-     - Subscribes to `/_kitshn/live` when enabled so published edits reflect automatically across open tabs.
+     - Sets URLs only after `sanitizeUrl` accepts them, so stored content cannot inject `javascript:` or `data:` links and images.
+     - Subscribes to `/_kitshn/live` only for editors with `control` when `live: true`, so public visitors open no socket and share no presence.
   4. `kitshn-cms/editor` — Full-Featured Content Editor, Inline Page Editor, Footer Login Trigger & Owner Inbox (`initCmsEditor(config)`):
      - **Discreet Footer Auth Slot**: Mounts a subtle `"Owner Login"` / `"כניסת מנהל"` button inside `[data-cms-auth-slot]` (at the bottom of each site's footer). Never clutters the public visual design.
      - **Auth Gate**: Calls `kitshn.me()`. When anonymous or lacking `control`, clicking the footer button triggers `kitshn.login()` (`/_kitshn/login`). When signed in with `control` (`me.canControl`), replaces the footer link with a subtle `"Edit Site"` / `"עריכת אתר"` trigger AND shows a compact floating bottom-corner Owner Bar (`Edit This Page`, `Content Studio`, `Inbox`, `Sign Out`).
@@ -31,15 +32,25 @@ A lightweight, zero-dependency, schema-driven CMS core and interactive site runt
          - Full English (`en`) and Hebrew (`he`, RTL) editor UI localization!
          - CSS custom property theming (`--cms-accent`, `--cms-accent-2`, `--cms-surface`) so each site keeps its own brand warmth in the editor.
          - Undo / Redo stack per editing session + unsaved-changes confirmation guard.
-         - Optimistic concurrency (`ifRevision`) on KV writes with clear conflict recovery prompt.
+         - Optimistic concurrency (`ifRevision`) on the manifest swap with clear conflict recovery prompt.
          - Full JSON Export / Import backup & per-section `"Reset to site defaults"` button.
          - **Unified Owner Inbox**: View, search, filter by status (`all` / `new` / `replied` / `archived`), update status (`ifRevision`), delete, and reply via Email or WhatsApp for every configured Active Site collection (`inquiries`, `orders`).
 
-## KV Storage Layout (Within kitshn Limits)
+## Storage Layout (Within kitshn Limits)
 
-- Each section stores its data under its own KV key `cms-sec-<sectionId>` (e.g., `cms-sec-site`, `cms-sec-pages`, `cms-sec-galleries`, `cms-sec-products`, `cms-sec-tours`, `cms-sec-jewelry`), staying well under the 256 KiB per-key limit.
-- `cms-manifest` stores `{ version: number, updatedAt: string, sections: string[] }` so public page loads can check in **1 single small request** which sections have live overrides (0 extra fetches when no overrides exist!).
+- `config.storage` selects the backend. `{ kind: "collection", collection: "cms" }` uses a collection with `rules: { read: "view", create: "control", update: "control", delete: "control" }`, so kitshn refuses a publish from anyone without `control`. `{ kind: "kv" }` is the default for compatibility; kitshn lets any Member with `use` write shared KV.
+- One manifest (`cms-manifest` key, or row `manifest`) stores `{ version: number, updatedAt: string, sections: Record<sectionId, entryKey> }`. A public page load reads it in **1 single small request** and fetches only the entries it names.
+- Each published section version is an immutable entry: KV key `cms-sec-<sectionId>-<stamp>` or row `sec-<sectionId>-<stamp>` holding `{ sectionId, value }`. Each stays below 240 KiB.
+- A publish writes new entries create-only, swaps the manifest with one `ifRevision` write (`ifVersion: 0` on the first publish), then deletes the entries the old manifest named. A failure before the swap leaves the published manifest untouched. A stale manifest fails the swap with a conflict. A reader that finds a named entry already deleted re-reads the manifest once.
+- A legacy KV manifest with `sections: string[]` still reads, mapping each id to `cms-sec-<id>`; the next publish migrates it.
 - Uploaded photos are stored via `kitshn.upload(file)` in R2 and referenced by their returned `/_kitshn/uploads/<id>` URL along with `width`, `height`, `alt`, and `uploadId`.
+
+## Security Model
+
+- **Who can publish**: the collection backend makes kitshn enforce `control` on every write. The editor's `me.canControl` check only decides what UI to show.
+- **What content can do**: the hydrator writes text through `textContent` and URLs through `sanitizeUrl` (relative paths, `#`, `http(s):`, and `mailto:`/`tel:` for links only).
+- **Who is visible**: public pages open no live socket; only editors with `live: true` do.
+- **Orders survive lost replies**: public forms use kitshn's recoverable create when the Site offers it. The page keeps the handle and a digest of the data, never the data, in sessionStorage.
 
 ## Package Exports (`package.json`)
 

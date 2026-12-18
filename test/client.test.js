@@ -94,7 +94,7 @@ test("conditionOf and conditionForEntry", () => {
 test("submitCollectionRow reports ok, rate limits and errors without throwing", async () => {
   const sdk = createMockSdk();
   setKitshnSdk(sdk);
-  assert.deepEqual(await submitCollectionRow("inquiries", { name: "A" }), { ok: true, id: "row1" });
+  assert.deepEqual(await submitCollectionRow("inquiries", { name: "A" }), { ok: true, id: "row1", recoverable: false });
 
   const limited = new MockKitshnError(429, "Collection create limit reached.", { error: { code: "rate-limited", retryAfterSec: 60 } });
   setKitshnSdk(createMockSdk({ addError: limited }));

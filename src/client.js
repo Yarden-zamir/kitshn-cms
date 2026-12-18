@@ -375,23 +375,246 @@ export async function deleteUpload(id) {
 // ---------------------------------------------------------------------------------------------------------------
 // Collections
 
-/** Adds one row, for public forms. Never throws: resolves to `{ ok: true, id }` or `{ ok: false, reason, message }`. */
-export async function submitCollectionRow(collectionName, data) {
+function submitFailure(e, extra = {}) {
+  const message = e instanceof Error ? e.message : String(e);
+  if (e && e.status === 429) {
+    const out = { ok: false, reason: "rate_limited", status: 429, message, ...extra };
+    if (typeof e.retryAfterSec === "number") out.retryAfterSec = e.retryAfterSec;
+    return out;
+  }
+  return { ok: false, reason: "error", status: (e && e.status) ?? null, message, ...extra };
+}
+
+/** @type {WeakMap<object, Promise<boolean>>} */
+const recoveryChecks = new WeakMap();
+
+/** Whether this Site can recover a lost create reply: `me().recovery` offers `row.create`. Asked once per SDK. */
+function recoveryAvailable(sdk) {
+  let check = recoveryChecks.get(sdk);
+  if (!check) {
+    check = (async () => {
+      try {
+        const recovery = (await sdk.me())?.recovery;
+        if (!recovery || typeof recovery !== "object") return false;
+        return !Array.isArray(recovery.actions) || recovery.actions.includes("row.create");
+      } catch {
+        return false;
+      }
+    })();
+    recoveryChecks.set(sdk, check);
+  }
+  return check;
+}
+
+/** sessionStorage key prefix of unconfirmed recoverable submissions: `kitshn-cms:pending:<collection>`. */
+export const PENDING_SUBMISSION_PREFIX = "kitshn-cms:pending:";
+
+/** Stand-in for pages where sessionStorage throws (sandboxed frames, some private modes). */
+const memoryPending = new Map();
+const memoryStore = {
+  getItem: (k) => (memoryPending.has(k) ? memoryPending.get(k) : null),
+  setItem: (k, v) => void memoryPending.set(k, String(v)),
+  removeItem: (k) => void memoryPending.delete(k),
+};
+
+function pendingStore() {
+  try {
+    const store = globalThis.sessionStorage;
+    if (store && typeof store.getItem === "function") {
+      store.getItem(PENDING_SUBMISSION_PREFIX);
+      return store;
+    }
+  } catch {
+    // Fall through to memory.
+  }
+  return memoryStore;
+}
+
+function readPending(key) {
+  try {
+    const text = pendingStore().getItem(key);
+    if (!text) return null;
+    const saved = JSON.parse(text);
+    return saved && saved.action && typeof saved.action.id === "string" ? { ...saved, text } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePending(key, value) {
+  try {
+    pendingStore().setItem(key, JSON.stringify(value));
+  } catch {
+    // A full store only loses recovery across reloads.
+    memoryStore.setItem(key, JSON.stringify(value));
+  }
+}
+
+/** Removes the handle; with `expected`, only while it is still that exact handle. */
+function clearPending(key, expected) {
+  for (const store of [pendingStore(), memoryStore]) {
+    try {
+      if (expected === undefined || store.getItem(key) === expected) store.removeItem(key);
+    } catch {
+      // Nothing to clear.
+    }
+  }
+}
+
+/**
+ * A digest of the submitted data, so a retry can be told apart from a new submission without keeping the visitor's
+ * data (names, phone numbers, addresses) in sessionStorage.
+ */
+async function fingerprint(data) {
+  const text = JSON.stringify(data) ?? "";
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle && typeof TextEncoder === "function") {
+    try {
+      const digest = await subtle.digest("SHA-256", new TextEncoder().encode(text));
+      return `sha256:${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+    } catch {
+      // No WebCrypto here: fall through.
+    }
+  }
+  let a = 0x811c9dc5;
+  let b = 0x9747b28c;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193) >>> 0;
+    b = Math.imul(b ^ c, 0x5bd1e995) >>> 0;
+  }
+  return `fnv:${text.length.toString(36)}:${a.toString(16)}:${b.toString(16)}`;
+}
+
+const pendingKeyOf = (collectionName, opts) => opts?.pendingKey ?? PENDING_SUBMISSION_PREFIX + collectionName;
+
+/** A definite refusal (4xx, or a paused kitshn): the request created nothing. */
+const isRefusal = (e) =>
+  Boolean(e && ((typeof e.status === "number" && e.status >= 400 && e.status < 500) || e.code === "paused"));
+
+const sending = new Set();
+
+/**
+ * Adds one row, for public forms. Never throws: resolves to `{ ok: true, id }` or `{ ok: false, reason, message }`.
+ *
+ * When the Site offers recovery (`me().recovery`: HTTPS or a signed-in caller), the create is recoverable. The handle
+ * from `prepareAdd()` is stored in sessionStorage before any data is sent. If the reply is lost, calling this again
+ * with the same data replays that handle, and kitshn answers with the original row id instead of adding a second
+ * order. `{ recoverable: false }`, a plain-HTTP preview or an SDK without `prepareAdd` uses `add()`.
+ */
+export async function submitCollectionRow(collectionName, data, opts = {}) {
   const sdk = await loadKitshnSdk();
   if (!sdk)
     return { ok: false, reason: "unavailable", message: "Sending is not available on this preview of the site." };
+  const key = pendingKeyOf(collectionName, opts);
+  if (sending.has(key)) return { ok: false, reason: "pending", message: "This form is already being sent." };
+  sending.add(key);
   try {
-    const row = await sdk.collection(collectionName).add(data);
-    return { ok: true, id: row && typeof row.id === "string" ? row.id : null };
+    const col = sdk.collection(collectionName);
+    const recoverable =
+      opts?.recoverable !== false &&
+      typeof col.prepareAdd === "function" &&
+      typeof col.submit === "function" &&
+      (await recoveryAvailable(sdk));
+    if (!recoverable) {
+      try {
+        const row = await col.add(data);
+        return { ok: true, id: row && typeof row.id === "string" ? row.id : null, recoverable: false };
+      } catch (error) {
+        return submitFailure(tagError(error), { recoverable: false });
+      }
+    }
+    return await submitRecoverable(collectionName, col, data, key, opts);
+  } catch (error) {
+    return submitFailure(tagError(error));
+  } finally {
+    sending.delete(key);
+  }
+}
+
+async function submitRecoverable(collectionName, col, data, key, opts) {
+  const digest = await fingerprint(data);
+  let saved = readPending(key);
+  // The visitor changed the form after an unconfirmed attempt: this is a new submission, not a retry.
+  if (saved && saved.fingerprint !== digest) {
+    clearPending(key);
+    saved = null;
+  }
+  const retry = saved !== null;
+  try {
+    const action = retry ? saved.action : await col.prepareAdd();
+    // Keep the handle before any data leaves the page.
+    if (!retry) writePending(key, { action, fingerprint: digest, at: Date.now() });
+    const proof = await col.submit(data, action);
+    clearPending(key);
+    return { ok: true, id: proof && typeof proof.id === "string" ? proof.id : null, recoverable: true, replayed: retry };
   } catch (error) {
     const e = tagError(error);
-    const message = e instanceof Error ? e.message : String(e);
-    if (e && e.status === 429) {
-      const out = { ok: false, reason: "rate_limited", status: 429, message };
-      if (typeof e.retryAfterSec === "number") out.retryAfterSec = e.retryAfterSec;
-      return out;
+    if (isRefusal(e)) {
+      if (!retry) clearPending(key);
+      else if (e.status !== 429) {
+        // A refused retry says nothing about the first attempt, so ask kitshn what that attempt did.
+        const status = await checkPendingSubmission(collectionName, opts).catch(() => null);
+        if (status && status.status === "committed")
+          return { ok: true, id: status.id ?? null, recoverable: true, replayed: true };
+        // No row exists for this handle and the handle itself is refused (expired, or the cookie is gone).
+        if (status && status.status === "unknown") clearPending(key);
+      }
     }
-    return { ok: false, reason: "error", status: (e && e.status) ?? null, message };
+    // Otherwise no reply arrived or the server failed: the row may exist, so the handle stays for a retry.
+    return submitFailure(e, { recoverable: true, pending: readPending(key) !== null });
+  }
+}
+
+/**
+ * Asks kitshn what happened to the unconfirmed recoverable submission of this collection: `{ status: "none" }` when
+ * nothing is pending, `{ status: "committed", id }` (and forgets the handle) when the row was created, or
+ * `{ status: "unknown" }` when kitshn has no record of it yet.
+ */
+export async function checkPendingSubmission(collectionName, opts = {}) {
+  const key = pendingKeyOf(collectionName, opts);
+  const saved = readPending(key);
+  if (!saved) return { status: "none" };
+  const sdk = await loadKitshnSdk();
+  const col = sdk ? sdk.collection(collectionName) : null;
+  if (!col || typeof col.addStatus !== "function") return { status: "unknown" };
+  try {
+    const result = await col.addStatus(saved.action.id);
+    if (result && result.status === "committed") {
+      clearPending(key, saved.text);
+      return { status: "committed", id: typeof result.id === "string" ? result.id : null };
+    }
+    return { status: "unknown" };
+  } catch (error) {
+    throw tagError(error);
+  }
+}
+
+/** Forgets the unconfirmed submission of this collection, once the visitor has resolved it another way. */
+export function forgetPendingSubmission(collectionName, opts = {}) {
+  clearPending(pendingKeyOf(collectionName, opts));
+}
+
+/** Reads one row. Null without a backend; a missing row reads as `{ id, data: null, version: 0, revision: null }`. */
+export async function getCollectionRow(collectionName, id) {
+  const sdk = await loadKitshnSdk();
+  if (!sdk) return null;
+  try {
+    const row = await sdk.collection(collectionName).get(id);
+    return row && typeof row === "object" ? row : { id, data: null, version: 0, revision: null };
+  } catch (error) {
+    if (error && error.status === 404) return { id, data: null, version: 0, revision: null };
+    throw tagError(error);
+  }
+}
+
+/** Adds one row. With `opts.id` it is create-only: an existing id rejects with `isConflict: true` (409). */
+export async function addCollectionRow(collectionName, data, opts) {
+  const sdk = await requireSdk();
+  try {
+    return await sdk.collection(collectionName).add(data, opts && opts.id ? { id: opts.id } : undefined);
+  } catch (error) {
+    throw tagError(error);
   }
 }
 

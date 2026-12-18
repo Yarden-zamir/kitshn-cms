@@ -56,14 +56,46 @@ export interface ListRowsResult<T extends Record<string, unknown> = Record<strin
 }
 
 export type SubmitResult =
-  | { readonly ok: true; readonly id: string | null }
+  | {
+      readonly ok: true;
+      readonly id: string | null;
+      /** True when the create used a recovery handle (`prepareAdd` / `submit`). */
+      readonly recoverable?: boolean;
+      /** True when this call replayed an earlier unconfirmed attempt: `id` is the row that attempt created. */
+      readonly replayed?: boolean;
+    }
   | {
       readonly ok: false;
-      readonly reason: "unavailable" | "rate_limited" | "error";
+      /** "pending": the same form is already being sent from this page. */
+      readonly reason: "unavailable" | "rate_limited" | "pending" | "error";
       readonly message: string;
       readonly status?: number | null;
       readonly retryAfterSec?: number;
+      readonly recoverable?: boolean;
+      /**
+       * The outcome is unknown (no reply, or a server error) and the handle is kept: calling `submitCollectionRow`
+       * again with the same data replays it without creating a second row. `checkPendingSubmission` asks kitshn.
+       */
+      readonly pending?: boolean;
     };
+
+export interface SubmitOptions {
+  /** Use kitshn's recoverable create when the Site offers it. Default true; false always uses `add()`. */
+  readonly recoverable?: boolean;
+  /** The sessionStorage key of the pending handle. Default `kitshn-cms:pending:<collection>`. */
+  readonly pendingKey?: string;
+}
+
+export type PendingSubmissionStatus =
+  | { readonly status: "none" }
+  | { readonly status: "committed"; readonly id: string | null }
+  | { readonly status: "unknown" };
+
+/** The handle `prepareAdd()` returns. */
+export interface RecoveryAction {
+  readonly id: string;
+  readonly [extra: string]: unknown;
+}
 
 export interface UploadImageOptions {
   /** Longest side after resizing. Default 1600. */
@@ -105,7 +137,12 @@ export interface KitshnSdk {
   };
   collection(name: string): {
     list(opts?: ListRowsOptions): Promise<any>;
+    get(id: string): Promise<any>;
     add(data: Record<string, unknown>, opts?: { id?: string }): Promise<any>;
+    /** Present on kitshn versions with recoverable creates. */
+    prepareAdd?(): Promise<RecoveryAction>;
+    submit?(data: Record<string, unknown>, action: RecoveryAction, opts?: { id?: string }): Promise<{ status: string; id: string }>;
+    addStatus?(id: string): Promise<{ status: "committed"; id: string } | { status: "unknown" }>;
     patch(id: string, patch: Record<string, unknown>, opts?: WriteCondition): Promise<any>;
     delete(id: string, opts?: WriteCondition): Promise<unknown>;
     subscribe(cb: (message: any) => void): () => void;
@@ -172,10 +209,31 @@ export declare function fitWithin(
 export declare function prepareImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<PreparedImage>;
 export declare function uploadImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<UploadedImage>;
 export declare function deleteUpload(id: string): Promise<void>;
+export declare const PENDING_SUBMISSION_PREFIX: "kitshn-cms:pending:";
 export declare function submitCollectionRow(
   collectionName: string,
   data: Record<string, unknown>,
+  opts?: SubmitOptions,
 ): Promise<SubmitResult>;
+export declare function checkPendingSubmission(
+  collectionName: string,
+  opts?: Pick<SubmitOptions, "pendingKey">,
+): Promise<PendingSubmissionStatus>;
+export declare function forgetPendingSubmission(collectionName: string, opts?: Pick<SubmitOptions, "pendingKey">): void;
+/** Null without a backend; a missing row reads as `{ id, data: null, version: 0, revision: null }`. */
+export declare function getCollectionRow<T extends Record<string, unknown> = Record<string, unknown>>(
+  collectionName: string,
+  id: string,
+): Promise<
+  | CollectionRow<T>
+  | { readonly id: string; readonly data: null; readonly version: 0; readonly revision: null }
+  | null
+>;
+export declare function addCollectionRow<T extends Record<string, unknown> = Record<string, unknown>>(
+  collectionName: string,
+  data: T,
+  opts?: { id?: string },
+): Promise<CollectionRow<T>>;
 export declare function listCollectionRows<T extends Record<string, unknown> = Record<string, unknown>>(
   collectionName: string,
   opts?: ListRowsOptions,

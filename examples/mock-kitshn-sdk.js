@@ -1,5 +1,5 @@
-// A browser stand-in for `/_kitshn/sdk.js`, for the local demo only. KV and rows live in localStorage; uploads
-// become object URLs. Add `?anon` to the page URL to be an anonymous visitor.
+// A browser stand-in for `/_kitshn/sdk.js`, for the local demo only. KV and rows live in localStorage; uploads go
+// to the demo server's memory and come back as `/_kitshn/uploads/<id>`. Add `?anon` to be an anonymous visitor.
 
 const store = (name, fallback) => {
   try {
@@ -119,8 +119,10 @@ const kitshn = {
     };
   },
   async upload(file, opts) {
-    await delay(400);
-    return { id: `u${Date.now()}`, url: URL.createObjectURL(file), filename: opts?.filename ?? file.name, contentType: file.type, sizeBytes: file.size };
+    const res = await fetch("/_mock/upload", { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file });
+    if (!res.ok) throw new KitshnError(res.status, "Upload failed");
+    const { id, url } = await res.json();
+    return { id, url, filename: opts?.filename ?? file.name, contentType: file.type, sizeBytes: file.size };
   },
   async deleteUpload() {},
 };

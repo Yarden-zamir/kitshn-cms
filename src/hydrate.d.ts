@@ -7,8 +7,20 @@ export type CmsStore = Record<string, any>;
 export interface CmsManifest {
   readonly version: number;
   readonly updatedAt: string | null;
-  readonly sections: string[];
+  /**
+   * Section id → the immutable key (KV) or row id (collection) of its published entry. A stored legacy manifest
+   * with `sections: [ids]` reads as `{ id: "cms-sec-<id>" }`.
+   */
+  readonly sections: Readonly<Record<string, string>>;
 }
+
+/**
+ * Where published content lives.
+ * - `{ kind: "kv" }` (default): shared KV keys. kitshn lets any Member with `use` write KV.
+ * - `{ kind: "collection", collection: "cms" }`: rows of a collection whose rules keep create, update and delete
+ *   at `control`, so kitshn refuses a publish from anyone else.
+ */
+export type CmsStorage = { readonly kind: "kv" } | { readonly kind: "collection"; readonly collection: string };
 
 export interface HydrateContext {
   readonly store: CmsStore;
@@ -44,7 +56,12 @@ export interface CmsConfig {
   readonly dir?: "ltr" | "rtl";
   /** The content locales of bilingual fields. Default ["en", "he"]. */
   readonly locales?: ReadonlyArray<Locale>;
-  /** Follow `cms-manifest` over `/_kitshn/live` (needs `live: true` on the site). Default false. */
+  /** Where published content lives. Default `{ kind: "kv" }`. */
+  readonly storage?: CmsStorage | { readonly kind: "collection"; readonly collection?: string };
+  /**
+   * Follow published edits over `/_kitshn/live` (needs `live: true` on the site). Default false. Only a caller
+   * with `control` subscribes; other visitors open no socket unless the page calls `runtime.startLive()`.
+   */
   readonly live?: boolean;
   /** The element to patch. Default `document`. */
   readonly root?: ParentNode;
@@ -71,11 +88,13 @@ export interface CmsLoadResult {
   readonly overrides: CmsStore;
   readonly manifest: CmsManifest;
   readonly manifestRevision: Revision | null;
-  /** KV version of `cms-manifest`; 0 when it does not exist. */
+  /** Storage version of the manifest; 0 when it does not exist. */
   readonly manifestVersion: number;
-  /** Revision of each read `cms-sec-<id>` key; null when missing. */
+  /** Revision of each read section entry; null when unpublished. */
   readonly revisions: Readonly<Record<string, Revision | null>>;
+  /** Storage version of each read section entry; 0 when unpublished. */
   readonly versions: Readonly<Record<string, number>>;
+  readonly storage: CmsStorage;
   /** False when no kitshn backend answered (static preview). */
   readonly available: boolean;
   readonly hasOverrides: boolean;
@@ -91,12 +110,28 @@ export interface CmsSaveMeta {
   readonly manifestVersion: number;
   readonly revisions: Readonly<Record<string, Revision | null>>;
   readonly versions: Readonly<Record<string, number>>;
+  /** Default `{ kind: "kv" }`. */
+  readonly storage?: CmsStorage;
 }
 
 export interface CmsSavedMeta extends CmsSaveMeta {
   readonly manifest: CmsManifest;
+  readonly storage: CmsStorage;
   /** Section ids written or reset by this save. */
   readonly written: string[];
+  /** Keys the previous manifest named and this one does not, now deleted. */
+  readonly retired: string[];
+  /** Keys that could not be deleted; they are unreferenced and safe to remove later. */
+  readonly cleanupFailed: string[];
+}
+
+/** Fields `saveCmsSections` adds to its error. */
+export interface CmsSaveError extends Error {
+  /** The meta to keep: the published manifest is unchanged. */
+  readonly savedMeta?: CmsSaveMeta & { readonly written: string[] };
+  /** New entries kept because a lost reply may have published the manifest that names them. */
+  readonly orphaned?: string[];
+  readonly isConflict?: boolean;
 }
 
 export type SectionChange =
@@ -116,6 +151,8 @@ export interface HydrateRuntime {
   refresh(): Promise<CmsLoadResult>;
   /** Stops following live updates. */
   stop(): void;
+  /** Follows published edits for this visitor, whoever they are (idempotent). See `CmsConfig.live`. */
+  startLive(): void;
 }
 
 declare global {
@@ -125,16 +162,33 @@ declare global {
 
 export declare const MANIFEST_KEY: "cms-manifest";
 export declare const SECTION_KEY_PREFIX: "cms-sec-";
+export declare const MANIFEST_ROW_ID: "manifest";
+export declare const DEFAULT_CMS_COLLECTION: "cms";
 export declare const MAX_SECTION_BYTES: number;
+/** The legacy mutable KV key of a section, `cms-sec-<id>`. */
 export declare function sectionKey(sectionId: string): string;
+/** A fresh immutable key (KV) or row id (collection) for one published version of a section. */
+export declare function newSectionKey(sectionId: string, storage?: CmsConfig["storage"]): string;
+/** Throws a `CmsError` with code "invalid" for an unknown storage. */
+export declare function resolveStorage(storage: CmsConfig["storage"] | null | undefined): CmsStorage;
 export declare function normalizeManifest(value: unknown): CmsManifest;
+/**
+ * A URL safe for `href` or `src`, or null: `/path` (not `//`), `./`, `../`, `#`, `https:`, `http:`, and with
+ * `allowMailTel` also `mailto:` and `tel:`. Everything else (`javascript:`, `data:`, `blob:`, control characters)
+ * is refused.
+ */
+export declare function sanitizeUrl(raw: unknown, opts?: { allowMailTel?: boolean }): string | null;
 export declare function jsonBytes(value: unknown): number;
 export declare function mergeStore(defaults: CmsStore | undefined, overrides: CmsStore | undefined): CmsStore;
 export declare function loadCmsStore(config?: CmsConfig, opts?: { allSections?: boolean }): Promise<CmsLoadResult>;
-/** Resolves to `meta` with the new revisions. A failure carries `savedMeta` (the writes that landed) on the error. */
+/**
+ * Writes new immutable section entries, swaps the manifest with one conditional write, then deletes the entries it
+ * replaced. Rejects with a `CmsSaveError`; a stale manifest rejects with `isConflict: true`.
+ */
 export declare function saveCmsSections<M extends CmsSaveMeta>(
   changes: ReadonlyArray<SectionChange>,
   meta: M,
+  opts?: { readonly storage?: CmsConfig["storage"] },
 ): Promise<Omit<M, keyof CmsSavedMeta> & CmsSavedMeta>;
 export declare function parseRef(ref: string | null | undefined): { sectionId: string; path: string };
 export declare function resolveRef(store: CmsStore, ref: string): unknown;

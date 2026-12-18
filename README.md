@@ -10,7 +10,7 @@ A content editor, live content hydrator, owner inbox and shared widgets for stat
 
 ## What a site gets
 
-- **Published edits on every page.** The site's own data files stay the defaults. Edits live in kitshn KV and patch the page after load through `data-cms-*` attributes. A page without edits makes one small request.
+- **Published edits on every page.** The site's own data files stay the defaults. Edits live in kitshn (a `control`-only collection or KV) and patch the page after load through `data-cms-*` attributes. A page without edits makes one small request. Each publish switches every page at once.
 - **A quiet owner login** in the footer. Owners with `control` get a floating toolbar: *Edit Page*, *Content Studio*, *Inbox*, *Sign Out*.
 - **Inline editing.** *Edit Page* outlines every editable element. Text and paragraphs open a popover with a live preview; photos and galleries open the Studio on that field. A save bar offers Undo, Discard and *Save & Publish*.
 - **The Content Studio**, a modal on any page or a full page at `/admin/`. It renders forms from a schema: text, textarea, paragraphs, number, boolean, url, select, image, gallery, object, bilingual and list. It has undo/redo, conflict detection, JSON export/import and per-section reset.
@@ -34,7 +34,8 @@ const config = {
   defaults, // { home: {...}, galleries: {...} } from the site's data files
   sections,
   collections,
-  live: true, // needs `live: true` on the site recipe
+  storage: { kind: "collection", collection: "cms" }, // recommended; omit for KV
+  live: true, // editors only; needs `live: true` on the site recipe
   onHydrate(store) {
     // Re-render what attributes cannot express: slideshows, product grids, FAQ lists.
   },
@@ -65,7 +66,25 @@ import { mountCmsStudio } from "kitshn-cms/editor";
 mountCmsStudio(document.querySelector("#studio"), config);
 ```
 
-The site recipe needs `kv: true`, plus `live: true` for live updates, `uploads` for photos and a `collections` entry per inbox. Give owners a `control` Wire.
+The site recipe needs a `cms` collection that only `control` can write (or `kv: true` for KV storage), plus `live: true` for live updates, `uploads` for photos and a `collections` entry per inbox. Give owners a `control` Wire.
+
+```ts
+site({
+  output: "public",
+  live: true,
+  uploads: { enabled: true },
+  collections: {
+    // Published content. Everyone may read it; kitshn refuses every write that lacks control.
+    cms: { rules: { read: "view", create: "control", update: "control", delete: "control" } },
+    inquiries: {
+      rules: { create: "view", read: "control", update: "control", delete: "control" },
+      createRateLimit: { max: 3, windowSec: 60 },
+    },
+  },
+});
+```
+
+Leave `createRateLimit` off the `cms` collection: one publish creates one row per changed section.
 
 ### Attributes
 
@@ -75,8 +94,8 @@ Each value is `sectionId:path`. Paths use dots, `[n]` and `[key=value]`: `galler
 | --- | --- |
 | `data-cms-text` | Sets `textContent`. |
 | `data-cms-paragraphs` | Rebuilds `<p>` children from an array, copying the first `<p>`'s attributes. |
-| `data-cms-image` | Sets `src` and `alt` on the `<img>` (or its child), and `width`/`height` where the markup already declares them. Drops a stale `srcset` and `<source>`. |
-| `data-cms-href` | Sets `href` on the `<a>` (or its child). |
+| `data-cms-image` | Sets `src` and `alt` on the `<img>` (or its child), and `width`/`height` where the markup already declares them. Drops a stale `srcset` and `<source>`. Ignores an unsafe `src` (see [Security](#security)). |
+| `data-cms-href` | Sets `href` on the `<a>` (or its child). Ignores an unsafe URL; allows `mailto:` and `tel:`. |
 | `data-cms-gallery` | Re-renders items by cloning the first child (or `[data-cms-gallery-item]`) as a template, or calls `config.renderGallery`. |
 | `data-cms-show` | Toggles `hidden` from a boolean. |
 | `data-cms-list` + `data-cms-renderer="name"` | Calls `config.renderers[name](el, value)`. |
@@ -86,7 +105,7 @@ Each value is `sectionId:path`. Paths use dots, `[n]` and `[key=value]`: `galler
 ```js
 export const sections = [
   {
-    id: "galleries", // stored as KV key cms-sec-galleries
+    id: "galleries", // the manifest maps "galleries" to its published entry
     label: { en: "Galleries", he: "גלריות" },
     page: "/galleries/",
     fields: [
@@ -113,21 +132,41 @@ export const collections = [{ name: "inquiries", label: { en: "Inquiries", he: "
 
 ## Storage
 
-| KV key | Holds |
-| --- | --- |
-| `cms-manifest` | `{ version, updatedAt, sections: [ids] }` |
-| `cms-sec-<id>` | The full data of one edited section, below 240 KiB (kitshn allows 256 KiB per key). |
+Choose the backend with `config.storage`. Both hold the same layout.
 
-Public pages read the manifest and only the sections it lists. *Save & Publish* writes each changed section with its read revision (`ifRevision`, or `ifVersion: 0` for a new key), then writes the manifest last. Public pages switch only after every section is stored. A stale revision stops the publish with a conflict banner; the draft stays until the owner exports it or reloads. *Reset to site defaults* deletes the section's key. An override merges over the defaults: objects merge key by key, arrays replace.
+| `storage` | Manifest | Section entries | Who can publish |
+| --- | --- | --- | --- |
+| `{ kind: "collection", collection: "cms" }` | row `manifest` | rows `sec-<sectionId>-<stamp>`, data `{ sectionId, value }` | Callers with `control`. kitshn enforces the collection rules on every write. |
+| `{ kind: "kv" }` (default) | key `cms-manifest` | keys `cms-sec-<sectionId>-<stamp>` | Any Member with `use`. kitshn allows `use` to write shared KV, so the editor's `control` check is only a UI gate. |
+
+Use the collection backend for new sites. KV remains the default so existing sites keep working without a recipe change. Switching backends starts from an empty store: export a backup in the Studio before you switch, then import it.
+
+The manifest is `{ version, updatedAt, sections: { <sectionId>: <entry key> } }`. Each section entry is immutable and stays below 240 KiB (kitshn allows 256 KiB per value). Public pages read the manifest and only the entries it names.
+
+*Save & Publish* runs in three steps:
+
+1. Write each changed section to a new entry. The write is create-only, so a published entry never changes.
+2. Swap the manifest with one conditional write: `ifRevision` of the manifest that was read, or `ifVersion: 0` for the first publish.
+3. Delete the entries the previous manifest named and the new one does not.
+
+Readers see either the whole previous version or the whole new one. If step 1 or 2 fails, the published manifest is unchanged and the publish deletes its new entries. After a lost reply in step 2, it keeps them, because the manifest may name them. If another editor published first, step 2 fails with a conflict; the draft stays until the owner exports it or reloads. A failed delete in step 3 does not fail the publish; the result lists it in `cleanupFailed`. *Reset to site defaults* removes the section from the manifest in step 2 and deletes its entry in step 3. An override merges over the defaults: objects merge key by key, arrays replace.
+
+A KV manifest from an earlier version stores `sections` as a list of ids. It still reads: each id maps to its old key `cms-sec-<id>`. The next publish writes the new format and deletes the old keys it replaces.
 
 Photos go through `kitshn.upload` after the browser resizes them to at most 1600 px and re-encodes them as WebP (JPEG where WebP encoding is missing). GIF and SVG upload unchanged.
+
+## Security
+
+- **URLs.** Before it sets an `href`, an image `src` or a gallery link, the hydrator passes the value through `sanitizeUrl`. It allows `/path` (not `//host`), `./`, `../`, `#fragment`, `https://` and `http://`. Links may also use `mailto:` and `tel:`. It refuses `javascript:`, `data:`, `blob:`, `vbscript:`, other schemes, protocol-relative URLs and control characters. The element then keeps its built-in value. Call `sanitizeUrl(url, { allowMailTel })` in `onHydrate` and renderers too.
+- **Live updates.** `hydrateCms` opens no `/_kitshn/live` socket by default. A live socket shares the names of signed-in visitors through presence and counts toward the Site's anonymous socket limit. With `live: true`, only a caller with `control` subscribes, so editors still see other editors' publishes and conflicts. Other visitors see new content on their next page load. A page can still opt a visitor in with `runtime.startLive()`.
+- **Form submissions.** `submitCollectionRow` uses kitshn's recoverable create when `kitshn.me()` offers `recovery` (HTTPS, or a signed-in caller). It stores the `prepareAdd()` handle in sessionStorage before it sends any data. It stores a SHA-256 digest of the data, never the data itself. If the reply is lost, the result has `pending: true`. The same call with the same data then returns the original row id instead of adding a second order. `checkPendingSubmission(collection)` asks kitshn what happened after a reload. A refused first attempt (4xx or paused) clears the handle. On plain HTTP, with an older SDK or with `{ recoverable: false }`, it falls back to `add()`.
 
 ## Modules
 
 | Import | Main exports |
 | --- | --- |
-| `kitshn-cms/client` | `loadKitshnSdk`, `getMe`, `login`, `logout`, `kvGet`, `kvSet`, `kvDelete`, `subscribeKv`, `uploadImage`, `deleteUpload`, `submitCollectionRow`, `listCollectionRows`, `patchCollectionRow`, `deleteCollectionRow`, `setKitshnSdk` |
-| `kitshn-cms/hydrate` | `hydrateCms`, `loadCmsStore`, `applyCmsToDom`, `saveCmsSections` |
+| `kitshn-cms/client` | `loadKitshnSdk`, `getMe`, `login`, `logout`, `kvGet`, `kvSet`, `kvDelete`, `subscribeKv`, `uploadImage`, `deleteUpload`, `submitCollectionRow`, `checkPendingSubmission`, `forgetPendingSubmission`, `getCollectionRow`, `addCollectionRow`, `listCollectionRows`, `patchCollectionRow`, `deleteCollectionRow`, `setKitshnSdk` |
+| `kitshn-cms/hydrate` | `hydrateCms`, `loadCmsStore`, `applyCmsToDom`, `saveCmsSections`, `sanitizeUrl`, `resolveStorage` |
 | `kitshn-cms/editor` | `initCmsEditor`, `mountCmsStudio`, `createCmsSession` |
 | `kitshn-cms/widgets` | `initSlideshow`, `initLightbox`, `initYouTubeFacades`, `parseYouTubeId` |
 | `kitshn-cms/path` | `getByPath`, `setByPath`, `deleteByPath`, `cloneJson`, `deepMerge` |

@@ -52,6 +52,13 @@ const raf = (fn) => (typeof requestAnimationFrame === "function" ? requestAnimat
 // ---------------------------------------------------------------------------------------------------------------
 // Session: the draft, its published revisions and publishing
 
+/** Whether the published manifest names an entry for this section. */
+function publishedIn(meta, sectionId) {
+  const sections = meta?.manifest?.sections;
+  if (Array.isArray(sections)) return sections.includes(sectionId);
+  return Boolean(sections && typeof sections === "object" && Object.hasOwn(sections, sectionId));
+}
+
 /** The editing session shared by inline mode and the Studio. */
 export function createCmsSession(config = {}) {
   const t = translator(resolveLocale(config.locale), config.strings);
@@ -175,10 +182,10 @@ export function createCmsSession(config = {}) {
       session.dispatch({ type: "discard" });
     },
     hasOverride(sectionId) {
-      return (meta?.versions?.[sectionId] ?? 0) > 0 && (meta?.manifest?.sections ?? []).includes(sectionId);
+      return publishedIn(meta, sectionId);
     },
     resetSection(sectionId) {
-      session.dispatch({ type: "reset-section", sectionId, hasOverride: (meta?.versions?.[sectionId] ?? 0) > 0 });
+      session.dispatch({ type: "reset-section", sectionId, hasOverride: publishedIn(meta, sectionId) });
     },
     uploadImage(file, field) {
       return uploadImage(file, {

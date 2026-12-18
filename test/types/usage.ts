@@ -1,5 +1,6 @@
 // Compile-only checks: the package resolves through its own exports map and the declarations fit together.
 import {
+  checkPendingSubmission,
   getMe,
   kvGet,
   kvSet,
@@ -10,7 +11,16 @@ import {
   type SubmitResult,
 } from "kitshn-cms/client";
 import { initCmsEditor, mountCmsStudio, type EditorConfig } from "kitshn-cms/editor";
-import { applyCmsToDom, hydrateCms, loadCmsStore, saveCmsSections, type CmsConfig } from "kitshn-cms/hydrate";
+import {
+  applyCmsToDom,
+  hydrateCms,
+  loadCmsStore,
+  sanitizeUrl,
+  saveCmsSections,
+  type CmsConfig,
+  type CmsSaveError,
+  type CmsStorage,
+} from "kitshn-cms/hydrate";
 import { getByPath, setByPath } from "kitshn-cms/path";
 import { validateSchema, type SectionSchema } from "kitshn-cms/schema";
 import { changesForSave, createEditorStore } from "kitshn-cms/state";
@@ -54,7 +64,10 @@ const config: EditorConfig = {
   sections,
   collections: [{ name: "inquiries", label: "Inquiries", emailField: "email", fields: [{ key: "message", format: "multiline" }] }],
   live: true,
+  storage: { kind: "collection", collection: "cms" },
   onHydrate(store, ctx) {
+    const href: string | null = sanitizeUrl(store.site?.instagram, { allowMailTel: true });
+    void href;
     const title: string | undefined = store.home?.en?.welcomeTitle;
     void title;
     void ctx.reason;
@@ -75,6 +88,11 @@ async function main(): Promise<void> {
   if (entry) await kvSet("cms-manifest", entry.value, { ifRevision: entry.revision ?? undefined });
   const result: SubmitResult = await submitCollectionRow("inquiries", { name: "A", email: "a@example.com" });
   if (!result.ok && result.reason === "rate_limited") void result.retryAfterSec;
+  const order = await submitCollectionRow("orders", { item: "bowl" }, { recoverable: true, pendingKey: "shop.pending" });
+  if (!order.ok && order.pending) {
+    const status = await checkPendingSubmission("orders", { pendingKey: "shop.pending" });
+    if (status.status === "committed") void status.id;
+  }
   const file = new File([], "a.jpg", { type: "image/jpeg" });
   const up = await uploadImage(file, { maxDim: 1200 });
   const src: string = up.src;
@@ -82,9 +100,20 @@ async function main(): Promise<void> {
   const loaded = await loadCmsStore(asCms, { allSections: true });
   const store = createEditorStore({ base: loaded.store, defaults: loaded.defaults });
   store.dispatch({ type: "set", sectionId: "home", path: "tours[slug=ramadan-nights].priceIls", value: 120 });
-  await saveCmsSections(changesForSave(store.getState()), loaded);
+  const kvStorage: CmsStorage = { kind: "kv" };
+  try {
+    const saved = await saveCmsSections(changesForSave(store.getState()), loaded, { storage: kvStorage });
+    const key: string | undefined = saved.manifest.sections["home"];
+    const retired: string[] = saved.retired;
+    void key;
+    void retired;
+  } catch (error) {
+    const e = error as CmsSaveError;
+    if (e.isConflict) void e.savedMeta?.manifestRevision;
+  }
   applyCmsToDom(loaded.store, asCms, document);
   const runtime = await hydrateCms(asCms);
+  runtime.startLive();
   runtime.stop();
   const title = getByPath<string>(loaded.store, "home.en.welcomeTitle");
   const next = setByPath(loaded.store, ["home", "en", "welcomeTitle"], title ?? "");
