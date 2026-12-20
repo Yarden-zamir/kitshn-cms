@@ -363,3 +363,55 @@ test("a full sessionStorage drops the stale entry instead of keeping it", async 
   await loadCmsStore({ defaults });
   assert.equal(session.map.has(KV_CACHE), false);
 });
+
+test("builtManifest skips all section fetches and DOM patches when live immutable keys match", async () => {
+  const sdk = createMockSdk();
+  const storage = { kind: "collection", collection: "cms" };
+  seedRow(sdk, "cms", "manifest", { version: 1, updatedAt: "2026-12-20T00:00:00Z", sections: { home: "sec-home-1a-aaaa", site: "sec-site-1a-bbbb" } });
+  seedRow(sdk, "cms", "sec-home-1a-aaaa", { sectionId: "home", value: { en: { welcomeTitle: "Baked Title" } } });
+  seedRow(sdk, "cms", "sec-site-1a-bbbb", { sectionId: "site", value: { phone: "050-1111111" } });
+  setKitshnSdk(sdk);
+
+  let hydratedCalls = 0;
+  const doc = page();
+  doc.title.textContent = "Baked Title";
+  const builtManifest = { version: 1, sections: { home: "sec-home-1a-aaaa", site: "sec-site-1a-bbbb" } };
+  const rt = await hydrateCms({
+    defaults: { home: { en: { welcomeTitle: "" } }, site: { phone: "" } },
+    storage,
+    builtManifest,
+    root: doc.doc,
+    onHydrate() {
+      hydratedCalls++;
+    },
+  });
+  assert.equal(rt.result.builtMatch, true);
+  assert.equal(hydratedCalls, 0, "onHydrate must not run when static HTML already matches builtManifest");
+  assert.equal(doc.title.textContent, "Baked Title", "baked HTML text must stay untouched");
+  const reads = sdk.calls.filter((c) => c[0] === "collection.get").map((c) => c[2]);
+  assert.deepEqual(reads, ["manifest"], "only manifest should be read when builtManifest matches");
+
+  // Once any section changes live, builtManifest fast-path falls through and fetches the live sections.
+  sdk.calls.length = 0;
+  seedRow(sdk, "cms", "sec-home-2b-cccc", { sectionId: "home", value: { en: { welcomeTitle: "Live Edit" } } });
+  seedRow(sdk, "cms", "manifest", { version: 2, updatedAt: "2026-12-20T01:00:00Z", sections: { home: "sec-home-2b-cccc", site: "sec-site-1a-bbbb" } });
+  const rt2 = await hydrateCms({
+    defaults: { home: { en: { welcomeTitle: "" } }, site: { phone: "" } },
+    storage,
+    builtManifest,
+    root: doc.doc,
+    onHydrate() {
+      hydratedCalls++;
+    },
+  });
+  assert.equal(rt2.result.builtMatch, undefined);
+  assert.equal(doc.title.textContent, "Live Edit");
+  assert.ok(hydratedCalls > 0);
+
+  // allSections (Studio/editor) always bypasses builtManifest to load real revisions.
+  sdk.calls.length = 0;
+  seedRow(sdk, "cms", "manifest", { version: 1, updatedAt: "2026-12-20T00:00:00Z", sections: { home: "sec-home-1a-aaaa", site: "sec-site-1a-bbbb" } });
+  const editorLoad = await loadCmsStore({ defaults, storage, builtManifest }, { allSections: true });
+  assert.equal(editorLoad.builtMatch, undefined);
+  assert.equal(editorLoad.store.home.en.welcomeTitle, "Baked Title");
+});

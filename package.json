@@ -60,6 +60,7 @@
       "import": "./src/fetch.js"
     },
     "./styles.css": "./src/styles.css",
+    "./widgets.css": "./src/widgets.css",
     "./package.json": "./package.json"
   },
   "files": [

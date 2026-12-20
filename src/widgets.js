@@ -130,10 +130,35 @@ export function initSlideshow(root, options = {}) {
 
   let index = Math.max(0, slides.findIndex((s) => s.classList.contains("is-active")));
   let timer = null;
+  let preloadTimer = null;
   let paused = false;
 
-  function goTo(i) {
+  /** Promotes deferred `img[data-src]` on a slide into `src` so hidden slides never compete with initial paint. */
+  function promoteSlide(slide) {
+    if (!slide || typeof slide.querySelectorAll !== "function") return;
+    for (const img of slide.querySelectorAll("img[data-src]")) {
+      const deferred = img.getAttribute("data-src");
+      if (deferred) {
+        img.setAttribute("src", deferred);
+        img.removeAttribute("data-src");
+      }
+    }
+  }
+
+  function scheduleNextPreload() {
+    if (preloadTimer) clearTimeout(preloadTimer);
+    if (slides.length <= 1) return;
+    const delay = Math.max(250, Math.min(2000, Math.floor(interval / 3)));
+    preloadTimer = setTimeout(() => {
+      preloadTimer = null;
+      promoteSlide(slides[(index + 1) % slides.length]);
+    }, delay);
+  }
+
+  function goTo(i, isInit = false) {
     index = ((i % slides.length) + slides.length) % slides.length;
+    promoteSlide(slides[index]);
+    if (!isInit && slides.length > 1) promoteSlide(slides[(index + 1) % slides.length]);
     slides.forEach((slide, k) => {
       const active = k === index;
       slide.classList.toggle("is-active", active);
@@ -148,17 +173,33 @@ export function initSlideshow(root, options = {}) {
   function stop() {
     if (timer) clearInterval(timer);
     timer = null;
+    if (preloadTimer) clearTimeout(preloadTimer);
+    preloadTimer = null;
   }
   function restart() {
     stop();
-    if (autoplay && !paused && !(doc.hidden ?? false)) timer = setInterval(next, interval);
+    if (autoplay && !paused && !(doc.hidden ?? false)) {
+      scheduleNextPreload();
+      timer = setInterval(next, interval);
+    }
   }
 
-  if (prevBtn) on(prevBtn, "click", () => (prev(), restart()));
-  if (nextBtn) on(nextBtn, "click", () => (next(), restart()));
-  on(root, "pointerenter", () => ((paused = true), stop()));
+  const warmNeighbors = () => {
+    if (slides.length <= 1) return;
+    promoteSlide(slides[(index + 1) % slides.length]);
+    promoteSlide(slides[(index - 1 + slides.length) % slides.length]);
+  };
+  if (prevBtn) {
+    on(prevBtn, "pointerenter", warmNeighbors);
+    on(prevBtn, "click", () => (prev(), restart()));
+  }
+  if (nextBtn) {
+    on(nextBtn, "pointerenter", warmNeighbors);
+    on(nextBtn, "click", () => (next(), restart()));
+  }
+  on(root, "pointerenter", () => ((paused = true), stop(), warmNeighbors()));
   on(root, "pointerleave", () => ((paused = false), restart()));
-  on(root, "focusin", () => ((paused = true), stop()));
+  on(root, "focusin", () => ((paused = true), stop(), warmNeighbors()));
   on(root, "focusout", (e) => {
     if (!root.contains(e.relatedTarget)) (paused = false), restart();
   });
@@ -172,6 +213,7 @@ export function initSlideshow(root, options = {}) {
   let startX = null;
   let startY = null;
   on(root, "touchstart", (e) => {
+    warmNeighbors();
     startX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
   }, { passive: true });
@@ -186,7 +228,7 @@ export function initSlideshow(root, options = {}) {
     restart();
   }, { passive: true });
 
-  goTo(index);
+  goTo(index, true);
   restart();
 
   const handle = {

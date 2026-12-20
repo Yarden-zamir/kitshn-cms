@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import { dirOf, resolveLocale, STRINGS, translate } from "../src/i18n.js";
 import { initSlideshow, parseYouTubeId, youTubeEmbedUrl, youTubeThumbnailUrl } from "../src/widgets.js";
+import { installTestDom } from "./helpers/interactive-dom.js";
 
 test("parseYouTubeId accepts ids and common URL shapes only", () => {
   for (const input of [
@@ -26,6 +27,42 @@ test("initSlideshow without a root or slides is a safe no-op", () => {
   assert.equal(handle.index, 0);
   handle.goTo(3);
   handle.destroy();
+});
+
+test("initSlideshow promotes deferred data-src only for active and upcoming slides", () => {
+  const env = installTestDom();
+  try {
+    const doc = env.doc;
+    const mk = (tag, attrs = {}, children = []) => {
+      const node = doc.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      for (const c of children) node.appendChild(c);
+      return node;
+    };
+    const img0 = mk("img", { src: "/images/hero-1.webp" });
+    const img1 = mk("img", { "data-src": "/images/hero-2.webp" });
+    const img2 = mk("img", { "data-src": "/images/hero-3.webp" });
+    const root = mk("section", { "data-autoplay": "false" }, [
+      mk("figure", { "data-slide": "", class: "is-active" }, [img0]),
+      mk("figure", { "data-slide": "" }, [img1]),
+      mk("figure", { "data-slide": "" }, [img2]),
+    ]);
+    doc.body.appendChild(root);
+    const handle = initSlideshow(root, { autoplay: false });
+    // On initial load, hidden slides stay deferred (no eager network fetch).
+    assert.equal(img0.getAttribute("src"), "/images/hero-1.webp");
+    assert.equal(img1.getAttribute("src"), null);
+    assert.equal(img2.getAttribute("src"), null);
+    // Navigating to slide 1 promotes slide 1 and preloads slide 2.
+    handle.next();
+    assert.equal(img1.getAttribute("src"), "/images/hero-2.webp");
+    assert.equal(img1.getAttribute("data-src"), null);
+    assert.equal(img2.getAttribute("src"), "/images/hero-3.webp");
+    assert.equal(img2.getAttribute("data-src"), null);
+    handle.destroy();
+  } finally {
+    env.restore();
+  }
 });
 
 test("i18n: every English key has Hebrew and Arabic strings, placeholders fill, and custom locales work", () => {

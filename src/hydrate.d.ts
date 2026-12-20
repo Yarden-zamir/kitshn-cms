@@ -72,6 +72,12 @@ export interface CmsConfig {
    * (only sections with a new entry key are fetched). Holds only published content. Default true.
    */
   readonly cache?: boolean;
+  /**
+   * The immutable section manifest baked into the static HTML at build time (e.g. from `fetchLiveCmsContent`).
+   * When every live manifest entry still matches these immutable keys, `hydrateCms` skips all section reads and DOM
+   * re-renders (0 section fetches, 1 manifest check). Ignored when `allSections` or a `?draft=` is active.
+   */
+  readonly builtManifest?: CmsManifest | { readonly sections: Readonly<Record<string, string>> } | null;
   /** The element to patch. Default `document`. */
   readonly root?: ParentNode;
   /** Re-render components that data attributes cannot express (slideshows, product grids, FAQ lists). */
@@ -119,6 +125,8 @@ export interface CmsLoadResult {
   /** False when no kitshn backend answered (static preview). */
   readonly available: boolean;
   readonly hasOverrides: boolean;
+  /** True when the live manifest matched `config.builtManifest` and all section fetches were skipped. */
+  readonly builtMatch?: boolean;
   readonly errors: ReadonlyArray<{ readonly key: string; readonly error: unknown }>;
   getSection<T = any>(sectionId: string): T | undefined;
   getValue<T = any>(sectionId: string, path?: string): T | undefined;

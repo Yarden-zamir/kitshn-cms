@@ -341,6 +341,18 @@ async function readStore(backend, ids, manifestEntry, errors, cached) {
  * unchanged manifest costs one read. The manifest itself is always read. Unless `config.cache` is false, a load
  * without errors stores what it read in the session cache, or removes the entry when nothing is published.
  */
+function manifestsMatchBuilt(live, built) {
+  if (!isPlainObject(built) || !isPlainObject(built.sections)) return false;
+  const liveIds = Object.keys(live.sections);
+  const builtIds = Object.keys(built.sections);
+  if (!liveIds.length || liveIds.length !== builtIds.length) return false;
+  for (const id of liveIds) {
+    const key = live.sections[id];
+    if (!key || key === sectionKey(id) || built.sections[id] !== key) return false;
+  }
+  return true;
+}
+
 export async function loadCmsStore(config = {}, opts = {}) {
   const defaults = config.defaults ?? {};
   const errors = [];
@@ -370,7 +382,32 @@ export async function loadCmsStore(config = {}, opts = {}) {
   };
 
   const cached = opts.cached ?? null;
-  let read = { manifest: normalizeManifest(manifestEntry?.value), revisions: {}, versions: {}, overrides: {}, missing: 0 };
+  const liveManifest = normalizeManifest(manifestEntry?.value);
+  if (!opts.allSections && backend && manifestEntry !== null && errors.length === 0 && manifestsMatchBuilt(liveManifest, config.builtManifest)) {
+    // Every published section matches the immutable keys already baked into the static HTML at build time:
+    // skip all section fetches. Drop any stale session cache entry whose keys no longer match.
+    if (config.cache !== false && cached) {
+      const staleCached = Object.keys(cached.overrides ?? {}).some((id) => !reusable(cached, id, liveManifest.sections[id]));
+      if (staleCached) clearCmsCache(backend.storage);
+    }
+    return makeResult({
+      store: mergeStore(defaults, {}),
+      defaults,
+      overrides: {},
+      manifest: liveManifest,
+      manifestRevision: manifestEntry.revision ?? null,
+      manifestVersion: manifestEntry.version ?? 0,
+      revisions: {},
+      versions: {},
+      storage: backend.storage,
+      available: true,
+      hasOverrides: false,
+      builtMatch: true,
+      errors: [],
+    });
+  }
+
+  let read = { manifest: liveManifest, revisions: {}, versions: {}, overrides: {}, missing: 0 };
   if (backend && manifestEntry !== null) {
     read = await readStore(backend, idsOf(manifestEntry), manifestEntry, errors, cached);
     // A named entry is gone: a publish retired it between our two reads. Read the newer manifest once.
@@ -1229,33 +1266,36 @@ export async function hydrateCms(config = {}) {
       console.warn("[kitshn-cms] could not apply cached content", error);
     }
   }
-  const loadConfig = useLiveCache ? config : { ...config, cache: false };
-  const result = config.previewMode
-    ? makeResult({
-        store: mergeStore(config.defaults ?? {}, {}),
-        defaults: config.defaults ?? {},
-        overrides: {},
-        manifest: normalizeManifest(null),
-        manifestRevision: null,
-        manifestVersion: 0,
-        revisions: {},
-        versions: {},
-        storage: { kind: "kv" },
-        available: false,
-        hasOverrides: false,
-        errors: [],
-      })
-    : await loadCmsStore(loadConfig, { cached });
+  const loadConfig = useLiveCache ? config : { ...config, cache: false, builtManifest: undefined };
+  let result;
   let loadedDraft = null;
   let draftNotFound = false;
-  if (activeDraftId !== null) {
-    try {
-      loadedDraft = await loadDraft(config, activeDraftId);
-      draftNotFound = loadedDraft === null;
-    } catch (error) {
+  if (config.previewMode) {
+    result = makeResult({
+      store: mergeStore(config.defaults ?? {}, {}),
+      defaults: config.defaults ?? {},
+      overrides: {},
+      manifest: normalizeManifest(null),
+      manifestRevision: null,
+      manifestVersion: 0,
+      revisions: {},
+      versions: {},
+      storage: { kind: "kv" },
+      available: false,
+      hasOverrides: false,
+      errors: [],
+    });
+  } else if (activeDraftId !== null) {
+    const draftPromise = loadDraft(config, activeDraftId).catch((error) => {
       console.warn(`[kitshn-cms] could not load draft "${activeDraftId}"`, error);
-      draftNotFound = true;
-    }
+      return null;
+    });
+    const [loadedStore, draft] = await Promise.all([loadCmsStore(loadConfig, { cached }), draftPromise]);
+    result = loadedStore;
+    loadedDraft = draft;
+    draftNotFound = loadedDraft === null;
+  } else {
+    result = await loadCmsStore(loadConfig, { cached });
   }
   const initialStore = loadedDraft ? mergeStore(result.store, loadedDraft.sections) : result.store;
 
@@ -1346,14 +1386,19 @@ export async function hydrateCms(config = {}) {
   };
   // The HTML already shows the defaults: patch only the sections with published overrides (or active draft sections),
   // minus those the cache already painted with the same entry, plus cached sections the server no longer overrides
-  // (back to defaults). A failed read keeps what the cache painted.
+  // (back to defaults). A failed read keeps what the cache painted. When `result.builtMatch` is true, the static HTML
+  // already matches the live manifest; only restore painted cached sections whose keys no longer match.
   const changedSet = new Set(
     Object.keys(result.overrides).filter(
       (id) => !(painted.includes(id) && reusable(cached, id, result.manifest.sections[id])),
     ),
   );
   if (loadedDraft) for (const id of Object.keys(loadedDraft.sections)) changedSet.add(id);
-  if (result.available && result.errors.length === 0) for (const id of painted) if (!Object.hasOwn(result.overrides, id)) changedSet.add(id);
+  if (result.builtMatch) {
+    for (const id of painted) if (!reusable(cached, id, result.manifest.sections[id])) changedSet.add(id);
+  } else if (result.available && result.errors.length === 0) {
+    for (const id of painted) if (!Object.hasOwn(result.overrides, id)) changedSet.add(id);
+  }
   const changed = [...changedSet];
   if (changed.length) applyCmsToDom(runtime.store, config, root, "load", changed);
   if (typeof window !== "undefined" && window.parent && window.parent !== window) {
