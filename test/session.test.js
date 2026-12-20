@@ -133,5 +133,120 @@ test("createCmsSession.refreshDrafts uses Promise.allSettled to survive partial 
   setKitshnSdk(baseSdk);
   await session.refreshDrafts();
   assert.equal(session.draftsError, null);
+
+  // Non-404 listSubmissions failure also surfaces in draftsError instead of being swallowed.
+  const failingSubsSdk = {
+    ...baseSdk,
+    collection(name) {
+      const col = baseSdk.collection(name);
+      if (name === "cms_submissions") {
+        return {
+          ...col,
+          async list() {
+            throw new MockKitshnError(500, "Submissions offline");
+          },
+        };
+      }
+      return col;
+    },
+  };
+  setKitshnSdk(failingSubsSdk);
+  await session.refreshDrafts();
+  assert.equal(session.draftsError, "Submissions offline");
   session.destroy();
+});
+
+test("createCmsSession tracks 401/403 authExpired, errorKind and sessionStorage dirty-draft autosave recovery", async () => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const mem = new Map();
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k),
+    },
+  });
+
+  try {
+    const baseSdk = createMockSdk();
+    let failMode = null;
+    const wrappedSdk = {
+      ...baseSdk,
+      collection(name) {
+        const col = baseSdk.collection(name);
+        return {
+          ...col,
+          async add(...args) {
+            if (failMode === "401") throw new MockKitshnError(401, "Unauthorized");
+            if (failMode === "500") throw new MockKitshnError(500, "Server exploded");
+            return col.add(...args);
+          },
+          async patch(...args) {
+            if (failMode === "401") throw new MockKitshnError(401, "Unauthorized");
+            if (failMode === "500") throw new MockKitshnError(500, "Server exploded");
+            return col.patch(...args);
+          },
+        };
+      },
+      async upload(...args) {
+        if (failMode === "403") throw new MockKitshnError(403, "Forbidden");
+        return baseSdk.upload(...args);
+      },
+    };
+    setKitshnSdk(wrappedSdk);
+
+    const session = createCmsSession(config);
+    await session.ensureLoaded();
+    session.set("home", "en.title", "Unsaved Precious Edit");
+
+    // 401 on live save -> sets authExpired, errorKind "live", preserves dirty edits, flushes autosave!
+    failMode = "401";
+    assert.equal(await session.save(), false);
+    assert.equal(session.status.authExpired, true);
+    assert.equal(session.status.errorKind, "live");
+    assert.equal(isDirty(session.state), true);
+
+    // 401 on saveAsNewDraft -> returns isAuthError: true and sets authExpired.
+    const draftCreate = await session.saveAsNewDraft({ id: "my-draft", title: "My Draft", includeCurrentEdits: true });
+    assert.equal(draftCreate.ok, false);
+    assert.equal(draftCreate.isAuthError, true);
+    assert.equal(session.status.authExpired, true);
+
+    // 500 on saveAsNewDraft -> sets errorKind "draft" (not "live")!
+    failMode = "500";
+    const draftErr = await session.saveAsNewDraft({ id: "my-draft", title: "My Draft", includeCurrentEdits: true });
+    assert.equal(draftErr.ok, false);
+    assert.equal(session.status.errorKind, "draft");
+
+    // 403 on uploadImage -> sets authExpired = true.
+    failMode = "403";
+    await assert.rejects(() => session.uploadImage(new File(["x"], "a.png", { type: "image/png" })));
+    assert.equal(session.status.authExpired, true);
+    session.destroy();
+
+    // Fresh session loads -> detects autosave snapshot in sessionStorage and offers restore/discard!
+    failMode = null;
+    const session2 = createCmsSession(config);
+    await session2.ensureLoaded();
+    assert.equal(session2.status.hasRestorableDraft, true);
+    assert.equal(session2.restorableDraft?.current?.home?.en?.title, "Unsaved Precious Edit");
+    assert.equal(session2.restoreAutosave(), true);
+    assert.equal(session2.state.current.home.en.title, "Unsaved Precious Edit");
+    assert.equal(session2.status.hasRestorableDraft, false);
+
+    // Successful save clears autosave snapshot so next load is clean!
+    assert.equal(await session2.save(), true);
+    assert.equal(session2.status.authExpired, false);
+    session2.destroy();
+
+    const session3 = createCmsSession(config);
+    await session3.ensureLoaded();
+    assert.equal(session3.status.hasRestorableDraft, false);
+    session3.destroy();
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, "sessionStorage", prevStorage);
+    else delete globalThis.sessionStorage;
+  }
 });

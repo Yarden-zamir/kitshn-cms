@@ -11,12 +11,14 @@ export interface FieldContext {
   readonly sectionId: string;
   /** Reads a value of the section draft. */
   get(path: string): any;
+  /** Reads the full current CMS store across all sections (for dynamic select options). */
+  getStore?(): Record<string, any>;
   /** Writes a value of the section draft. Writes with the same `coalesce` key in a row share one undo step. */
   set(path: string, value: unknown, opts?: { coalesce?: string }): void;
   /** Ends the current typing undo step. */
   endTyping(): void;
   /** Uploads a photo with the field's or the site's image options. */
-  upload(file: File, field: ImageField | GalleryField): Promise<UploadedImage>;
+  upload(file: File, field: ImageField | GalleryField, opts?: { readonly onStage?: (stage: "preparing" | "uploading") => void }): Promise<UploadedImage>;
   /** UI state that survives redraws (selected list item, active locale tab). */
   readonly ui: Map<string, any>;
   /** Where dialogs open. */

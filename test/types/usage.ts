@@ -52,7 +52,7 @@ import {
 } from "kitshn-cms/hydrate";
 import { getByPath, setByPath } from "kitshn-cms/path";
 import { foldText } from "kitshn-cms/inbox";
-import { validateSchema, type SectionSchema } from "kitshn-cms/schema";
+import { resolveSelectOptions, validateSchema, validateSection, type SectionSchema } from "kitshn-cms/schema";
 import { changesForSave, createEditorStore } from "kitshn-cms/state";
 import { initLightbox, initSlideshow, initYouTubeFacades } from "kitshn-cms/widgets";
 import * as all from "kitshn-cms";
@@ -64,24 +64,26 @@ const sections: SectionSchema[] = [
     page: "/",
     fields: [
       { type: "bilingual", fields: [{ key: "welcomeTitle", type: "text" }, { key: "intro", type: "paragraphs" }] },
-      { key: "hero", type: "gallery", captions: false },
-      { key: "cover", type: "image", valueFormat: "object" },
+      { key: "hero", type: "gallery", captions: false, localizedAlt: true, captionLabel: { en: "Credit", he: "קרדיט" } },
+      { key: "cover", type: "image", valueFormat: "object", localizedAlt: true },
       { key: "showBanner", type: "boolean" },
       { key: "email", type: "email" },
       { key: "phone", type: "phone" },
       { key: "video", type: "youtube" },
       { key: "tags", type: "list", of: { type: "text" } },
       { key: "layout", type: "select", options: ["grid", { value: "list", label: { en: "List", he: "רשימה", ar: "قائمة" } }] },
+      { key: "dynCat", type: "select", optionsFrom: { section: "home", path: "tours", valueKey: "slug", labelKey: "{locale}.title" } },
       {
         key: "tours",
         type: "list",
+        uniqueKey: "slug",
         filterBy: "category",
         itemLabel: "{locale}.title",
         itemImage: "photos[0]",
         defaultItem: () => ({ slug: "new-tour", en: { title: "" }, he: { title: "" }, photos: [] }),
         fields: [
-          { key: "slug", type: "text", required: true },
-          { type: "bilingual", fields: [{ key: "title", type: "text" }] },
+          { key: "slug", type: "text", required: true, pattern: "^[a-z0-9-]+$" },
+          { type: "bilingual", requiredLocales: ["en"], requireOneOf: ["en", "he"], fields: [{ key: "title", type: "text" }] },
           { key: "priceIls", type: "number", min: 0, unit: "₪" },
           { key: "photos", type: "gallery" },
           { key: "details", type: "object", fields: [{ key: "url", type: "url" }] },
@@ -104,6 +106,7 @@ const config: EditorConfig = {
   drafts: { collection: "cms_drafts", submissionsCollection: "cms_submissions", param: "draft", schemaVersion: 1 },
   trustedPreviewOrigins: ["https://site.example.com"],
   previewMode: false,
+  previewPages: [{ path: "/", label: { en: "Home", he: "בית" } }],
   productionAdminUrl: "https://site.example.com/admin/",
   onHydrate(store, ctx) {
     const href: string | null = sanitizeUrl(store.site?.instagram, { allowMailTel: true });
@@ -121,7 +124,10 @@ const asCms: CmsConfig = config;
 
 async function main(): Promise<void> {
   const me = await getMe();
-  if (me.canControl) await initCmsEditor(config);
+  if (me.canControl) {
+    const ed = await initCmsEditor(config);
+    await ed.openStudio({ focus: { sectionId: "home", path: "cover", kind: "image" } });
+  }
   const admin = document.querySelector<HTMLElement>("#admin");
   if (admin) await mountCmsStudio(admin, config);
   const entry = await kvGet<{ version: number }>("cms-manifest");
@@ -134,7 +140,7 @@ async function main(): Promise<void> {
     if (status.status === "committed") void status.id;
   }
   const file = new File([], "a.jpg", { type: "image/jpeg" });
-  const up = await uploadImage(file, { maxDim: 1200 });
+  const up = await uploadImage(file, { maxDim: 1200, onStage: (s) => void s });
   const heic: boolean = isImageFile(file) && (await isHeicFile(file));
   void heic;
   const unsupported = new CmsError("x", { code: "unsupported_image" });
@@ -144,6 +150,7 @@ async function main(): Promise<void> {
   const loaded = await loadCmsStore(asCms, { allSections: true });
   const store = createEditorStore({ base: loaded.store, defaults: loaded.defaults });
   store.dispatch({ type: "set", sectionId: "home", path: "tours[slug=ramadan-nights].priceIls", value: 120 });
+  store.dispatch({ type: "revert-section", sectionId: "home", value: loaded.store.home });
   const kvStorage: CmsStorage = { kind: "kv" };
   try {
     const saved = await saveCmsSections(changesForSave(store.getState()), loaded, { storage: kvStorage });
@@ -168,7 +175,9 @@ async function main(): Promise<void> {
   const next = setByPath(loaded.store, ["home", "en", "welcomeTitle"], title ?? "");
   void next;
   const problems: string[] = validateSchema({ sections });
-  void problems;
+  const secProblems = validateSection(sections[0], loaded.store.home, asCms, loaded.store);
+  const dynOpts = resolveSelectOptions({ optionsFrom: { section: "home", path: "tours", valueKey: "slug", labelKey: "{locale}.title" } }, loaded.store, asCms, "he");
+  void [problems, secProblems, dynOpts];
   const show = initSlideshow(document.querySelector("[data-slideshow]"), { interval: 5000 });
   show.goTo(1);
   const lb = initLightbox();
@@ -191,7 +200,7 @@ async function main(): Promise<void> {
   const drafts = await listDrafts(asCms);
   const loadedDraft = await loadDraft(asCms, slug);
   const savedDraft = await saveDraft(asCms, { id: slug, title: "Spring Launch", sections: { home: {} } });
-  const pubRes = await publishDraft(asCms, slug, { force: false });
+  const pubRes = await publishDraft(asCms, slug, { force: false, keepDraft: true, clearPromoted: true });
   if (!pubRes.ok && pubRes.reason === "base_changed") void pubRes.currentRevision;
   await deleteDraft(asCms, slug);
   const subs = await listSubmissions(asCms);

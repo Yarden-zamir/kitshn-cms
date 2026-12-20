@@ -24,6 +24,14 @@ export interface EditorState {
 export type EditorAction =
   | { readonly type: "set"; readonly sectionId: string; readonly path?: DataPath; readonly value: unknown; readonly coalesceKey?: string | null }
   | { readonly type: "replace-section"; readonly sectionId: string; readonly value: unknown }
+  | {
+      readonly type: "revert-section";
+      readonly sectionId: string;
+      readonly value: unknown;
+      readonly past?: ReadonlyArray<HistoryEntry>;
+      readonly future?: ReadonlyArray<HistoryEntry>;
+      readonly resets?: ReadonlyArray<string>;
+    }
   | { readonly type: "import"; readonly sections: Readonly<Record<string, unknown>> }
   /** `hasOverride: false` when the section has no stored key: the reset then only edits the draft. */
   | { readonly type: "reset-section"; readonly sectionId: string; readonly hasOverride?: boolean }

@@ -27,7 +27,7 @@ import {
   subscribeCollection,
   subscribeKv,
 } from "./client.js";
-import { getActiveDraftId, loadDraft, resolveDraftsConfig, rewriteUploadUrls, sanitizeOrigin } from "./drafts.js";
+import { draftUrl, getActiveDraftId, loadDraft, resolveDraftsConfig, rewriteUploadUrls, sanitizeOrigin } from "./drafts.js";
 import { cloneJson, deepMerge, getByPath, isPlainObject } from "./path.js";
 
 export const MANIFEST_KEY = "cms-manifest";
@@ -450,10 +450,16 @@ export async function saveCmsSections(changes, meta, opts = {}) {
   const created = [];
 
   for (const change of changes) {
-    if (!change.reset && jsonBytes(change.value) > MAX_SECTION_BYTES)
-      throw new CmsError(`Section "${change.sectionId}" is larger than ${Math.round(MAX_SECTION_BYTES / 1024)} KiB.`, {
-        code: "too_large",
-      });
+    if (!change.reset) {
+      const bytes = jsonBytes(change.value);
+      if (bytes > MAX_SECTION_BYTES)
+        throw new CmsError(`Section "${change.sectionId}" is larger than ${Math.round(MAX_SECTION_BYTES / 1024)} KiB.`, {
+          code: "too_large",
+          sectionId: change.sectionId,
+          sizeBytes: bytes,
+          maxBytes: MAX_SECTION_BYTES,
+        });
+    }
   }
 
   let entry;
@@ -720,7 +726,7 @@ function renderGalleryItems(el, items, ctx) {
   el.replaceChildren(...nodes);
 }
 
-const SIMPLE_EMAIL_RE = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
+const SIMPLE_EMAIL_RE = /^[^\s\u0000-\u001F\u007F@<>()[\]\\,;:"'?&#=]+@[^\s\u0000-\u001F\u007F@<>()[\]\\,;:"'?&#=]+\.[^\s\u0000-\u001F\u007F@<>()[\]\\,;:"'?&#=]+$/;
 
 function patchElement(el, kind, value, ctx) {
   switch (kind) {
@@ -897,6 +903,25 @@ function emit(name, detail) {
 const PREVIEW_EDITABLE =
   "[data-cms-text],[data-cms-lines],[data-cms-paragraphs],[data-cms-image],[data-cms-bg],[data-cms-gallery],[data-cms-href],[data-cms-tel],[data-cms-mailto],[data-cms-list]";
 const PREVIEW_KIND_ORDER = ["list", "gallery", "image", "bg", "paragraphs", "lines", "text", "href", "tel", "mailto"];
+const PREVIEW_PARENT_KEY = "kcms:preview-parent";
+
+function readStoredPreviewParent() {
+  try {
+    return sanitizeOrigin(sessionStore()?.getItem(PREVIEW_PARENT_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPreviewParent(origin) {
+  const safe = sanitizeOrigin(origin);
+  if (!safe) return;
+  try {
+    sessionStore()?.setItem(PREVIEW_PARENT_KEY, safe);
+  } catch {
+    // Private/sandboxed frames may block sessionStorage.
+  }
+}
 
 function humanizeSegment(path) {
   const cleaned = String(path ?? "").replace(/\[[^\]]*\]/g, "");
@@ -907,14 +932,16 @@ function humanizeSegment(path) {
 
 /**
  * Connects a preview iframe receiver to a trusted parent editor via `postMessage`.
- * Strictly validates BOTH `event.origin` (against `config.trustedPreviewOrigins` and own `location.origin`, never `"*"`)
- * AND `event.source === window.parent`. Rewrites relative `/_kitshn/uploads/...` URLs using `baseOrigin` before calling
- * `runtime.apply(merged, "preview")`. Also supports cross-origin inline editing (`kcms:preview-inline` -> `kcms:preview-pick`)
- * without exposing credentials to the preview host. Returns an unsubscribe function.
+ * Strictly validates BOTH `event.origin` and `event.source === window.parent`. Cross-origin `trustedPreviewOrigins`
+ * are ONLY accepted when `config.previewMode === true`; live production sites accept ONLY exact `location.origin`
+ * (for Studio's own live preview pane). Rewrites relative `/_kitshn/uploads/...` URLs using `baseOrigin` before
+ * calling `runtime.apply(merged, "preview")`. Also supports cross-origin inline editing (`kcms:preview-inline` ->
+ * `kcms:preview-pick`) without exposing credentials to the preview host. Returns an unsubscribe function.
  */
 export function connectPreviewReceiver(runtime, opts = {}) {
   const config = runtime?.config ?? {};
-  const rawOrigins = Array.isArray(config.trustedPreviewOrigins) ? config.trustedPreviewOrigins : [];
+  const isPreviewHost = config.previewMode === true;
+  const rawOrigins = isPreviewHost && Array.isArray(config.trustedPreviewOrigins) ? config.trustedPreviewOrigins : [];
   const win = opts.window ?? (typeof window !== "undefined" ? window : null);
   const doc = opts.document ?? (typeof document !== "undefined" ? document : null);
   if (!win || !win.parent || win.parent === win || typeof win.addEventListener !== "function") {
@@ -954,7 +981,11 @@ export function connectPreviewReceiver(runtime, opts = {}) {
       if (badge.style) badge.style.display = "none";
     }
   };
-  const findEditable = (node) => (node && typeof node.closest === "function" ? node.closest(PREVIEW_EDITABLE) : null);
+  const findEditable = (node) => {
+    const el = node && typeof node.closest === "function" ? node.closest(PREVIEW_EDITABLE) : null;
+    if (!el || el.tagName === "OPTION" || el.tagName === "OPTGROUP") return null;
+    return el;
+  };
 
   const labelForElement = (el, ref) => {
     const { sectionId, path } = parseRef(ref);
@@ -1035,7 +1066,14 @@ export function connectPreviewReceiver(runtime, opts = {}) {
 
   const onKey = (e) => {
     if (!inlineOn) return;
-    if ((e.key === "Enter" || e.key === " ") && e.target && typeof e.target.matches === "function" && e.target.matches(PREVIEW_EDITABLE)) {
+    if (
+      (e.key === "Enter" || e.key === " ") &&
+      e.target &&
+      typeof e.target.matches === "function" &&
+      e.target.matches(PREVIEW_EDITABLE) &&
+      e.target.tagName !== "OPTION" &&
+      e.target.tagName !== "OPTGROUP"
+    ) {
       e.preventDefault();
       e.stopPropagation();
       pickElement(e.target);
@@ -1052,15 +1090,15 @@ export function connectPreviewReceiver(runtime, opts = {}) {
         inlineStyle = doc.createElement("style");
         inlineStyle.setAttribute("data-kcms-preview-inline-style", "");
         inlineStyle.textContent =
-          `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}){outline:1.5px dashed rgba(47,111,94,.6);outline-offset:3px;cursor:pointer;pointer-events:auto !important;}` +
-          `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):hover,html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):focus-visible{outline:2px solid #2f6f5e;outline-offset:3px;}` +
+          `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):not(option):not(optgroup){outline:1.5px dashed rgba(47,111,94,.6);outline-offset:3px;cursor:pointer;pointer-events:auto !important;}` +
+          `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):not(option):not(optgroup):hover,html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):not(option):not(optgroup):focus-visible{outline:2px solid #2f6f5e;outline-offset:3px;}` +
           `html[data-cms-editing="true"] .kcms-editing-target{outline:2.5px solid #c8794a !important;outline-offset:4px;}` +
           `.kcms-preview-edit-badge{position:fixed;z-index:2147483000;display:inline-flex;align-items:center;padding:3px 7px;border-radius:6px;background:#2f6f5e;color:#fff;font:600 11px/1.15 system-ui,sans-serif;pointer-events:none;box-shadow:0 4px 12px rgba(28,31,30,.24);transform:translateY(-100%);}` +
           `.kcms-preview-edit-badge[hidden]{display:none !important;}`;
         doc.head.appendChild(inlineStyle);
       }
       for (const el of doc.querySelectorAll(PREVIEW_EDITABLE)) {
-        if (el.hasAttribute("tabindex")) continue;
+        if (el.tagName === "OPTION" || el.tagName === "OPTGROUP" || el.hasAttribute("tabindex")) continue;
         el.setAttribute("tabindex", "0");
         addedTabindex.push(el);
       }
@@ -1100,6 +1138,7 @@ export function connectPreviewReceiver(runtime, opts = {}) {
     const msg = event.data;
     if (!isPlainObject(msg)) return;
     parentOrigin = event.origin;
+    if (isPreviewHost && event.origin !== ownOrigin) writeStoredPreviewParent(event.origin);
     if (msg.type === "kcms:preview-apply" && isPlainObject(msg.data)) {
       const safeBase = typeof msg.baseOrigin === "string" ? sanitizeOrigin(msg.baseOrigin) : null;
       const incoming = safeBase ? rewriteUploadUrls(msg.data, safeBase) : msg.data;
@@ -1129,7 +1168,17 @@ export function connectPreviewReceiver(runtime, opts = {}) {
   if (typeof doc?.referrer === "string" && doc.referrer) {
     refOrigin = sanitizeOrigin(doc.referrer);
   }
-  const targets = refOrigin && trusted.has(refOrigin) ? [refOrigin] : [...trusted];
+  // Exclude ownOrigin from the referrer shortcut: after navigating to a subpage inside a PR preview iframe,
+  // document.referrer becomes ownOrigin, which would otherwise drop the cross-origin parent handshake.
+  let targets;
+  if (refOrigin && refOrigin !== ownOrigin && trusted.has(refOrigin)) {
+    if (isPreviewHost) writeStoredPreviewParent(refOrigin);
+    targets = [refOrigin];
+  } else {
+    const storedParent = isPreviewHost ? readStoredPreviewParent() : null;
+    if (storedParent && storedParent !== ownOrigin && trusted.has(storedParent)) targets = [storedParent];
+    else targets = [...trusted];
+  }
   for (const targetOrigin of targets) {
     try {
       win.parent.postMessage(readyMsg, targetOrigin);
@@ -1214,6 +1263,8 @@ export async function hydrateCms(config = {}) {
   let stopLive = null;
   /** @type {(() => void) | null} */
   let stopPreview = null;
+  /** @type {(() => void) | null} */
+  let stopDraftLinks = null;
   /** @type {any} */
   const runtime = {
     config,
@@ -1261,6 +1312,8 @@ export async function hydrateCms(config = {}) {
       stopLive = null;
       if (stopPreview) stopPreview();
       stopPreview = null;
+      if (stopDraftLinks) stopDraftLinks();
+      stopDraftLinks = null;
     },
     startLive() {
       if (stopLive) return;
@@ -1305,6 +1358,35 @@ export async function hydrateCms(config = {}) {
   if (changed.length) applyCmsToDom(runtime.store, config, root, "load", changed);
   if (typeof window !== "undefined" && window.parent && window.parent !== window) {
     stopPreview = connectPreviewReceiver(runtime);
+  }
+  if (!config.previewMode && draftsCfg.enabled && root && typeof root.addEventListener === "function" && typeof location !== "undefined") {
+    const onDraftLinkClick = (e) => {
+      if (!runtime.draftId || runtime.previewEmbedded) return;
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      if (typeof document !== "undefined" && document.documentElement?.getAttribute?.("data-cms-editing") === "true") return;
+      const a = e.target && typeof e.target.closest === "function" ? e.target.closest("a[href]") : null;
+      const targetAttr = a ? String(a.getAttribute?.("target") ?? a.target ?? "").trim() : "";
+      if (!a || (targetAttr && targetAttr !== "_self") || a.hasAttribute("download")) return;
+      if (typeof a.closest === "function" && a.closest(".kcms-root")) return;
+      const rawHref = a.getAttribute("href");
+      if (!rawHref || rawHref.startsWith("#")) return;
+      let target;
+      try {
+        target = new URL(rawHref, location.href);
+      } catch {
+        return;
+      }
+      if (target.origin !== location.origin) return;
+      if (target.pathname === "/admin" || target.pathname.startsWith("/admin/") || target.pathname.startsWith("/_kitshn/")) return;
+      if (target.pathname === location.pathname && target.search === location.search && target.hash) return;
+      if (target.searchParams.has(draftsCfg.param)) return;
+      e.preventDefault();
+      const nextHref = draftUrl(runtime.draftId, target.href, draftsCfg.param);
+      if (typeof location.assign === "function") location.assign(nextHref);
+      else location.href = nextHref;
+    };
+    root.addEventListener("click", onDraftLinkClick);
+    stopDraftLinks = () => root.removeEventListener("click", onDraftLinkClick);
   }
   if (config.live === true && result.available && !config.previewMode) {
     const me = await getMe();

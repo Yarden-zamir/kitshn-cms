@@ -22,6 +22,9 @@ export class CmsError extends Error {
     this.isRateLimited = this.code === "rate_limited" || this.status === 429;
     this.isAuthError = this.code === "auth" || this.status === 401 || this.status === 403;
     if (options.retryAfterSec !== undefined) this.retryAfterSec = options.retryAfterSec;
+    if (options.sectionId !== undefined) this.sectionId = options.sectionId;
+    if (options.sizeBytes !== undefined) this.sizeBytes = options.sizeBytes;
+    if (options.maxBytes !== undefined) this.maxBytes = options.maxBytes;
     if (options.cause !== undefined) this.cause = options.cause;
   }
 }
@@ -557,8 +560,10 @@ export async function prepareImage(file, opts = {}) {
 /** Compresses an image (see prepareImage) and uploads it with `kitshn.upload`. */
 export async function uploadImage(file, opts = {}) {
   const sdk = await requireSdk();
+  opts.onStage?.("preparing");
   const prepared = await prepareImage(file, opts);
   const filename = prepared.file.name || file.name || "photo";
+  opts.onStage?.("uploading");
   try {
     const upload = await sdk.upload(prepared.file, { filename });
     return {

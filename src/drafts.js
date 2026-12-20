@@ -74,10 +74,17 @@ export function resolveDraftsConfig(config) {
   return { enabled: true, collection, submissionsCollection, param, schemaVersion };
 }
 
+function shortRand(len = 4) {
+  const bytes = new Uint8Array(4);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return [...bytes].map((b) => b.toString(36).padStart(2, "0")).join("").slice(0, len);
+}
+
 /** Normalizes arbitrary input into a valid draft slug (`[a-z0-9][a-z0-9-]{0,39}`), or `""` when no ASCII slug exists. */
 export function slugifyDraftId(input) {
   if (typeof input !== "string") return "";
-  return input
+  const slug = input
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
@@ -85,6 +92,14 @@ export function slugifyDraftId(input) {
     .replace(/^-+|-+$/g, "")
     .slice(0, 40)
     .replace(/-+$/g, "");
+  if (!slug) return "";
+  // Titles in Hebrew/Arabic that only preserve a year or digits (e.g. "עדכון קיץ 2026" -> "2026")
+  // would collide across drafts; prefix and salt them cleanly.
+  if (/^\d[\d-]*$/.test(slug)) {
+    const core = slug.slice(0, 29).replace(/-+$/g, "");
+    return `draft-${core}-${shortRand(4)}`.slice(0, 40).replace(/-+$/g, "");
+  }
+  return slug;
 }
 
 /** True when `id` matches `[a-z0-9][a-z0-9-]{0,39}`. */
@@ -416,8 +431,14 @@ export async function saveDraft(config = {}, input) {
   if (sectionsInput) {
     for (const [secId, value] of Object.entries(sectionsInput)) {
       if (secId === "__proto__" || secId === "constructor" || secId === "prototype") continue;
-      if (jsonBytes(value) > MAX_SECTION_BYTES)
-        throw new CmsError(`Section "${secId}" is larger than ${Math.round(MAX_SECTION_BYTES / 1024)} KiB.`, { code: "too_large" });
+      const bytes = jsonBytes(value);
+      if (bytes > MAX_SECTION_BYTES)
+        throw new CmsError(`Section "${secId}" is larger than ${Math.round(MAX_SECTION_BYTES / 1024)} KiB.`, {
+          code: "too_large",
+          sectionId: secId,
+          sizeBytes: bytes,
+          maxBytes: MAX_SECTION_BYTES,
+        });
     }
   }
 
@@ -612,6 +633,17 @@ export async function publishDraft(config = {}, draftId, opts = {}) {
     } catch {
       draftDeleted = false;
     }
+  } else if (opts.clearPromoted && sectionIds.length > 0) {
+    try {
+      await saveDraft(config, {
+        id: draftId,
+        removeSections: sectionIds,
+        baseRevision: saved.manifestRevision ?? live.manifestRevision ?? null,
+        expectedRevision: draft.revision,
+      });
+    } catch {
+      // Content promotion already succeeded; keep the redesign draft row intact even if metadata cleanup fails.
+    }
   }
   return { ok: true, saved, promotedSections: sectionIds, draftDeleted };
 }
@@ -620,22 +652,30 @@ export async function publishDraft(config = {}, draftId, opts = {}) {
 // Agent Draft Submissions (`cms_submissions`)
 
 function normalizeSubmission(row, defaultSchemaVersion = DEFAULT_SCHEMA_VERSION) {
-  const data = isPlainObject(row?.data) ? row.data : null;
-  if (!data || !isPlainObject(data.sections)) return null;
-  const draftId = slugifyDraftId(String(data.draftId ?? ""));
-  if (!draftId) return null;
-  const sections = cleanInlineSections(data.sections);
+  if (!row || row.id === undefined || row.id === null) return null;
+  const data = isPlainObject(row.data) ? row.data : null;
+  const rawDraftId = typeof data?.draftId === "string" ? data.draftId.trim() : "";
+  const hasValidSectionsObj = Boolean(data && isPlainObject(data.sections));
+  const sections = hasValidSectionsObj ? cleanInlineSections(data.sections) : {};
   const sectionIds = Object.keys(sections).sort();
+  const draftId = isValidDraftId(rawDraftId) ? rawDraftId : slugifyDraftId(rawDraftId);
+  let malformedReason = null;
+  if (!hasValidSectionsObj) malformedReason = "invalid_sections";
+  else if (!isValidDraftId(draftId)) malformedReason = "invalid_draft_id";
+  else if (sectionIds.length === 0) malformedReason = "empty_sections";
   return {
     rowId: String(row.id),
-    submissionId: typeof data.submissionId === "string" && data.submissionId ? data.submissionId : String(row.id),
-    draftId,
-    title: typeof data.title === "string" && data.title.trim() ? data.title.trim() : draftId,
-    baseRevision: typeof data.baseRevision === "string" && data.baseRevision ? data.baseRevision : null,
-    schemaVersion: typeof data.schemaVersion === "number" && Number.isInteger(data.schemaVersion) ? data.schemaVersion : defaultSchemaVersion,
-    note: typeof data.note === "string" ? data.note.trim() : "",
+    submissionId: typeof data?.submissionId === "string" && data.submissionId ? data.submissionId : String(row.id),
+    draftId: isValidDraftId(draftId) ? draftId : "",
+    rawDraftId,
+    title: typeof data?.title === "string" && data.title.trim() ? data.title.trim() : (isValidDraftId(draftId) ? draftId : rawDraftId || String(row.id)),
+    baseRevision: typeof data?.baseRevision === "string" && data.baseRevision ? data.baseRevision : null,
+    schemaVersion: typeof data?.schemaVersion === "number" && Number.isInteger(data.schemaVersion) ? data.schemaVersion : defaultSchemaVersion,
+    note: typeof data?.note === "string" ? data.note.trim() : "",
     sections,
     sectionIds,
+    malformed: malformedReason !== null,
+    malformedReason,
     createdAt: typeof row.createdAt === "number" ? row.createdAt : 0,
     updatedAt: typeof row.updatedAt === "number" ? row.updatedAt : 0,
     revision: typeof row.revision === "string" ? row.revision : null,
@@ -732,8 +772,21 @@ export async function applySubmission(config = {}, rowId, opts = {}) {
     expectedRevision: existing?.revision ?? null,
   });
 
-  await deleteCollectionRow(cfg.submissionsCollection, rowId);
-  return { ok: true, draftId: targetDraftId, appliedSections: incomingIds.sort(), draft: saved };
+  let deleteFailed = false;
+  let deleteError = undefined;
+  try {
+    await deleteCollectionRow(cfg.submissionsCollection, rowId);
+  } catch (error) {
+    deleteFailed = true;
+    deleteError = error instanceof Error ? error.message : String(error);
+  }
+  return {
+    ok: true,
+    draftId: targetDraftId,
+    appliedSections: incomingIds.sort(),
+    draft: saved,
+    ...(deleteFailed ? { deleteFailed: true, deleteError } : {}),
+  };
 }
 
 /** Deletes one pending agent submission row. */

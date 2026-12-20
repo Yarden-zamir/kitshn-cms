@@ -103,6 +103,8 @@ export interface UploadImageOptions {
   /** Encoder quality from 0 to 1. Default 0.84. */
   readonly quality?: number;
   readonly alt?: string;
+  /** Optional progress callback invoked before preparing (HEIC/resize) and before uploading. */
+  readonly onStage?: (stage: "preparing" | "uploading") => void;
 }
 
 export interface UploadedImage {
@@ -165,6 +167,9 @@ export declare class CmsError extends Error {
       status?: number | null;
       body?: unknown;
       retryAfterSec?: number;
+      sectionId?: string;
+      sizeBytes?: number;
+      maxBytes?: number;
       cause?: unknown;
     },
   );
@@ -176,6 +181,9 @@ export declare class CmsError extends Error {
   readonly isRateLimited: boolean;
   readonly isAuthError: boolean;
   readonly retryAfterSec?: number;
+  readonly sectionId?: string;
+  readonly sizeBytes?: number;
+  readonly maxBytes?: number;
 }
 
 /** Any error thrown by the write helpers carries these flags. */

@@ -64,6 +64,11 @@ test("slugifyDraftId, isValidDraftId, draftRowId and newDraftSectionKey", () => 
   assert.equal(slugifyDraftId("Spring Launch 2026!"), "spring-launch-2026");
   assert.equal(slugifyDraftId("  ---Café__Menu---  "), "cafe-menu");
   assert.equal(slugifyDraftId("שלום עולם"), "");
+  const heYear1 = slugifyDraftId("עדכון קיץ 2026");
+  const heYear2 = slugifyDraftId("עדכון חורף 2026");
+  assert.match(heYear1, /^draft-2026-[a-z0-9]+$/);
+  assert.equal(isValidDraftId(heYear1), true);
+  assert.notEqual(heYear1, heYear2, "numeric-only slugs get a unique suffix so they don't collide");
   assert.equal(slugifyDraftId("a".repeat(60)).length, 40);
   assert.equal(isValidDraftId("spring-launch"), true);
   assert.equal(isValidDraftId("Bad_Slug"), false);
@@ -456,4 +461,139 @@ test("hydrateCms overlays ?draft=<id> without reading or polluting live sessionS
   assert.equal(rtMissing.draft, null);
   assert.equal(rtMissing.draftNotFound, true);
   assert.equal(h1.textContent, "Live Title");
+});
+
+test("publishDraft keepDraft + clearPromoted preserves redesign code link and clears promoted sections", async () => {
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  await saveDraft(config, {
+    id: "redesign-pr",
+    title: "Redesign PR #7",
+    code: { previewUrl: "https://pr-7.pages.dev/", branch: "redesign", pullRequest: 7 },
+    sections: { home: { en: { welcomeTitle: "Promoted Redesign Copy", intro: ["Live now"] } } },
+  });
+
+  const res = await publishDraft(config, "redesign-pr", { keepDraft: true, clearPromoted: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.draftDeleted, false);
+
+  // Live store received the promoted content.
+  const live = await loadCmsStore({ ...config, cache: false }, { allSections: true });
+  assert.equal(live.store.home.en.welcomeTitle, "Promoted Redesign Copy");
+
+  // Redesign draft still exists with its PR preview link, baseRevision updated, and promoted sections cleared!
+  const remaining = await loadDraft(config, "redesign-pr");
+  assert.ok(remaining, "redesign draft row kept");
+  assert.equal(remaining.code?.previewUrl, "https://pr-7.pages.dev/");
+  assert.equal(remaining.code?.pullRequest, 7);
+  assert.deepEqual(remaining.sectionIds, []);
+  assert.equal(remaining.baseRevision, live.manifestRevision);
+});
+
+test("listSubmissions surfaces malformed submissions and applySubmission reports post-apply deleteFailed", async () => {
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  seedRow(sdk, "cms_submissions", "sub-hebrew", {
+    draftId: "השקת אביב",
+    title: "השקת אביב",
+    sections: { home: { en: { welcomeTitle: "Hi" } } },
+  });
+  seedRow(sdk, "cms_submissions", "sub-good", {
+    draftId: "spring-ok",
+    title: "Spring OK",
+    sections: { home: { en: { welcomeTitle: "Saved Despite Delete Failure" } } },
+  });
+
+  const subs = await listSubmissions(config);
+  const bad = subs.find((s) => s.rowId === "sub-hebrew");
+  assert.ok(bad, "malformed submission is surfaced instead of silently dropped");
+  assert.equal(bad.malformed, true);
+  assert.equal(bad.rawDraftId, "השקת אביב");
+
+  // Fail delete ONLY on cms_submissions so applySubmission saves the draft then catches deleteFailed!
+  const failingDeleteSdk = {
+    ...sdk,
+    collection(name) {
+      const col = sdk.collection(name);
+      if (name === "cms_submissions") {
+        return {
+          ...col,
+          async delete() {
+            throw new MockKitshnError(500, "delete timeout");
+          },
+        };
+      }
+      return col;
+    },
+  };
+  setKitshnSdk(failingDeleteSdk);
+  const res = await applySubmission(config, "sub-good");
+  assert.equal(res.ok, true);
+  assert.equal(res.deleteFailed, true);
+  assert.equal(res.draftId, "spring-ok");
+  const draft = await loadDraft(config, "spring-ok");
+  assert.equal(draft.sections.home.en.welcomeTitle, "Saved Despite Delete Failure");
+});
+
+test("hydrateCms preserves ?draft=<slug> across same-origin internal link clicks and skips admin/hash/external links", async () => {
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  await saveDraft(config, { id: "spring", title: "Spring", sections: { home: { en: { welcomeTitle: "Draft" } } } });
+
+  const navigated = [];
+  Object.defineProperty(globalThis, "location", {
+    configurable: true,
+    writable: true,
+    value: {
+      origin: "https://site.example",
+      href: "https://site.example/?draft=spring",
+      pathname: "/",
+      search: "?draft=spring",
+      hash: "",
+      assign: (url) => navigated.push(url),
+    },
+  });
+
+  const listeners = new Map();
+  const doc = new FakeDocument();
+  doc.documentElement.setAttribute("lang", "en");
+  doc.addEventListener = (type, fn) => {
+    if (!listeners.has(type)) listeners.set(type, new Set());
+    listeners.get(type).add(fn);
+  };
+  doc.removeEventListener = (type, fn) => listeners.get(type)?.delete(fn);
+
+  const mkLink = (attrs) => {
+    const a = el(doc, "a", attrs, "Link");
+    a.closest = (sel) => (sel === "a[href]" ? a : null);
+    doc.body.append(a);
+    return a;
+  };
+  const internal = mkLink({ href: "/about" });
+  const adminLink = mkLink({ href: "/admin/" });
+  const hashOnly = mkLink({ href: "#contact" });
+  const blankTarget = mkLink({ href: "/about", target: "_blank" });
+  const external = mkLink({ href: "https://other.example/page" });
+
+  const rt = await hydrateCms({ ...config, root: doc });
+  const click = (target, extra = {}) => {
+    let prevented = false;
+    for (const fn of listeners.get("click") ?? []) {
+      fn({ target, button: 0, preventDefault: () => { prevented = true; }, ...extra });
+    }
+    return prevented;
+  };
+
+  assert.equal(click(internal), true, "internal link intercepted");
+  assert.deepEqual(navigated, ["https://site.example/about?draft=spring"]);
+
+  assert.equal(click(internal, { metaKey: true }), false, "Cmd-click ignored");
+  assert.equal(click(adminLink), false, "/admin/ ignored");
+  assert.equal(click(hashOnly), false, "#hash ignored");
+  assert.equal(click(blankTarget), false, "target=_blank ignored");
+  assert.equal(click(external), false, "cross-origin ignored");
+  assert.deepEqual(navigated, ["https://site.example/about?draft=spring"]);
+
+  rt.stop();
+  assert.equal(listeners.get("click")?.size ?? 0, 0, "stop removes link click listener");
 });

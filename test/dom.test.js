@@ -83,17 +83,64 @@ test("modalDialog traps Tab focus inside the dialog and closes on Escape", () =>
   void modal;
 });
 
-test("pickFiles resolves and removes input via window focus fallback when cancel never fires", async () => {
+test("pickFiles resolves and removes input via window focus fallback only on legacy browsers without oncancel", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   env = installTestDom();
-  const pending = pickFiles({ accept: "image/*" });
-  const fileInput = env.doc.body.querySelector("input");
-  assert.ok(fileInput, "hidden file input mounted");
-  assert.equal(fileInput.clicked, true);
+  const prevHtmlInput = globalThis.HTMLInputElement;
+  delete globalThis.HTMLInputElement;
+  try {
+    const pending = pickFiles({ accept: "image/*" });
+    const fileInput = env.doc.body.querySelector("input");
+    assert.ok(fileInput, "hidden file input mounted");
+    assert.equal(fileInput.clicked, true);
 
-  // Simulate older Safari/WebView returning focus without firing `cancel`.
-  env.win.dispatchEvent({ type: "focus" });
-  const files = await pending;
-  assert.deepEqual(files, []);
-  assert.equal(env.doc.body.querySelector("input"), null, "input cleaned up");
-  assert.equal(env.win.listeners.get("focus")?.size ?? 0, 0, "focus listener removed");
+    // Simulate older Safari/WebView returning focus without firing `cancel`.
+    env.win.dispatchEvent({ type: "focus" });
+    t.mock.timers.tick(400);
+    // Must NOT settle at 400ms (slow iCloud / mobile HEIC pickers take longer).
+    assert.ok(env.doc.body.querySelector("input"), "input still mounted at 400ms");
+
+    t.mock.timers.tick(5000);
+    const files = await pending;
+    assert.deepEqual(files, []);
+    assert.equal(env.doc.body.querySelector("input"), null, "input cleaned up after generous fallback");
+    assert.equal(env.win.listeners.get("focus")?.size ?? 0, 0, "focus listener removed");
+  } finally {
+    if (prevHtmlInput === undefined) delete globalThis.HTMLInputElement;
+    else globalThis.HTMLInputElement = prevHtmlInput;
+  }
+});
+
+test("pickFiles relies on native change and cancel when HTMLInputElement supports oncancel (no focus timer drop)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  env = installTestDom();
+  const prevHtmlInput = globalThis.HTMLInputElement;
+  globalThis.HTMLInputElement = { prototype: { oncancel: null } };
+  try {
+    // 1. Slow iCloud photo transfer: window.focus fires long before change -> must NOT drop selection!
+    const pending = pickFiles({ accept: "image/*" });
+    const fileInput = env.doc.body.querySelector("input");
+    assert.ok(fileInput);
+    assert.equal(env.win.listeners.get("focus")?.size ?? 0, 0, "does not attach window.focus timer when oncancel is supported");
+    env.win.dispatchEvent({ type: "focus" });
+    t.mock.timers.tick(10000);
+    assert.ok(env.doc.body.querySelector("input"), "input stays alive waiting for slow change event");
+
+    const fakeFile = { name: "icloud-heic.heic" };
+    fileInput.files = [fakeFile];
+    fileInput.dispatchEvent({ type: "change" });
+    const chosen = await pending;
+    assert.deepEqual(chosen, [fakeFile]);
+    assert.equal(env.doc.body.querySelector("input"), null);
+
+    // 2. Native cancel event resolves [] immediately and cleans up input.
+    const cancelled = pickFiles({ accept: "image/*" });
+    const input2 = env.doc.body.querySelector("input");
+    input2.dispatchEvent({ type: "cancel" });
+    assert.deepEqual(await cancelled, []);
+    assert.equal(env.doc.body.querySelector("input"), null);
+  } finally {
+    if (prevHtmlInput === undefined) delete globalThis.HTMLInputElement;
+    else globalThis.HTMLInputElement = prevHtmlInput;
+  }
 });

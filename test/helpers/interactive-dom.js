@@ -165,7 +165,18 @@ export class TestElement extends TestNode {
     this.scrollTop = 0;
     this.scrollHeight = 40;
     this.offsetParent = {};
-    this.style = {};
+    this.style = {
+      _props: new Map(),
+      setProperty(name, value) {
+        this._props.set(name, String(value));
+      },
+      removeProperty(name) {
+        this._props.delete(name);
+      },
+      getPropertyValue(name) {
+        return this._props.get(name) ?? "";
+      },
+    };
     this.dataset = new Proxy(
       {},
       {
@@ -347,13 +358,19 @@ export class TestElement extends TestNode {
       },
       ...event,
     };
+    const doc = this.ownerDocument;
+    if (doc?._dispatchCapture) doc._dispatchCapture(ev);
     let cur = this;
     while (cur && !ev.propagationStopped) {
       for (const fn of [...(cur._listeners.get(ev.type) ?? [])]) fn(ev);
       if (ev.bubbles === false) break;
       cur = cur.parentElement;
     }
+    if (!ev.propagationStopped && ev.bubbles !== false && doc?._dispatchBubble) doc._dispatchBubble(ev);
     return !ev.defaultPrevented;
+  }
+  getBoundingClientRect() {
+    return { top: 0, left: 0, right: 200, bottom: 40, width: 200, height: 40 };
   }
   focus() {
     this.ownerDocument.activeElement = this;
@@ -398,7 +415,8 @@ export function installTestDom() {
     Node: globalThis.Node,
     requestAnimationFrame: globalThis.requestAnimationFrame,
   };
-  const docListeners = new Map();
+  const docCaptureListeners = new Map();
+  const docBubbleListeners = new Map();
   const winListeners = new Map();
   const doc = {
     activeElement: null,
@@ -410,12 +428,28 @@ export function installTestDom() {
     createElementNS(_ns, tag) {
       return new TestElement(tag, doc);
     },
-    addEventListener(type, fn) {
-      if (!docListeners.has(type)) docListeners.set(type, new Set());
-      docListeners.get(type).add(fn);
+    addEventListener(type, fn, opts) {
+      const cap = opts === true || (typeof opts === "object" && Boolean(opts?.capture));
+      const map = cap ? docCaptureListeners : docBubbleListeners;
+      if (!map.has(type)) map.set(type, new Set());
+      map.get(type).add(fn);
     },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn);
+    removeEventListener(type, fn, opts) {
+      const cap = opts === true || (typeof opts === "object" && Boolean(opts?.capture));
+      const map = cap ? docCaptureListeners : docBubbleListeners;
+      map.get(type)?.delete(fn);
+    },
+    _dispatchCapture(ev) {
+      for (const fn of [...(docCaptureListeners.get(ev.type) ?? [])]) {
+        if (ev.propagationStopped) break;
+        fn(ev);
+      }
+    },
+    _dispatchBubble(ev) {
+      for (const fn of [...(docBubbleListeners.get(ev.type) ?? [])]) {
+        if (ev.propagationStopped) break;
+        fn(ev);
+      }
     },
     dispatchKeydown(key, extra = {}) {
       const ev = {
@@ -423,13 +457,17 @@ export function installTestDom() {
         key,
         shiftKey: false,
         defaultPrevented: false,
+        propagationStopped: false,
         preventDefault() {
           this.defaultPrevented = true;
         },
-        stopPropagation() {},
+        stopPropagation() {
+          this.propagationStopped = true;
+        },
         ...extra,
       };
-      for (const fn of [...(docListeners.get("keydown") ?? [])]) fn(ev);
+      for (const fn of [...(docCaptureListeners.get("keydown") ?? [])]) fn(ev);
+      for (const fn of [...(docBubbleListeners.get("keydown") ?? [])]) fn(ev);
       return ev;
     },
     querySelectorAll(sel) {

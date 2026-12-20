@@ -23,14 +23,14 @@ export function countByStatus(rows, col) {
 }
 
 /**
- * Folds text for accent- and diacritic-insensitive search: lowercases, strips Latin marks, Hebrew niqqud and
- * cantillation, Arabic harakat and tatweel, and normalizes Arabic alef, alef maksura and teh marbuta.
+ * Folds text for accent- and diacritic-insensitive search: lowercases, strips Latin marks, Hebrew niqqud,
+ * cantillation and quotes/geresh, Arabic harakat and tatweel, and normalizes Arabic alef, alef maksura and teh marbuta.
  */
 export function foldText(text) {
   return String(text ?? "")
     .toLowerCase()
     .normalize("NFKD")
-    .replace(/[\u0300-\u036f\u0591-\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]/g, "")
+    .replace(/[\u0300-\u036f\u0591-\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640"'׳״]/g, "")
     .replace(/[إأآٱ]/g, "ا")
     .replace(/ى/g, "ي")
     .replace(/ة/g, "ه");
@@ -49,29 +49,62 @@ function collectValueStrings(node, out) {
   for (const v of Object.values(node)) collectValueStrings(v, out);
 }
 
+function isItemsKey(key, col) {
+  if (col?.itemsField && key === col.itemsField) return true;
+  const k = String(key).toLowerCase();
+  return k === "itemsjson" || k === "items" || k === "cart";
+}
+
 /** Rows that match a status ("all" for any) and a free-text query over every data value (not keys). */
 export function filterRows(rows, { status = "all", query = "" } = {}, col) {
   const q = foldText(query).trim();
+  const terms = q ? q.split(/\s+/).filter(Boolean) : [];
   return rows.filter((row) => {
     if (status !== "all" && rowStatus(row, col) !== status) return false;
-    if (!q) return true;
+    if (!terms.length) return true;
     const parts = [];
-    collectValueStrings(row.data ?? {}, parts);
+    const data = row.data && typeof row.data === "object" ? row.data : {};
+    for (const [key, val] of Object.entries(data)) {
+      if (isItemsKey(key, col)) {
+        const lines = parseItems(val);
+        if (lines) {
+          for (const l of lines) {
+            if (l.name) parts.push(l.name);
+            if (l.qty !== null && l.qty !== undefined) parts.push(String(l.qty));
+            if (l.price !== null) parts.push(String(l.price));
+          }
+          continue;
+        }
+      }
+      collectValueStrings(val, parts);
+    }
     if (row.id !== undefined && row.id !== null) parts.push(String(row.id));
-    return foldText(parts.join(" ")).includes(q);
+    const joined = parts.join(" ");
+    const haystack = foldText(joined);
+    const digits = joined.replace(/\D+/g, "");
+    return terms.every((term) => {
+      if (haystack.includes(term)) return true;
+      const td = term.replace(/\D+/g, "");
+      return td.length >= 4 && digits.includes(td);
+    });
   });
 }
 
 /** Digits of an international phone number. Local numbers that start with 0 get `countryCode` (default 972). */
 export function normalizePhone(phone, countryCode = "972") {
   if (phone === undefined || phone === null) return null;
-  let text = String(phone).trim();
+  const text = String(phone).trim();
   const plus = text.startsWith("+");
+  const cc = String(countryCode ?? "").replace(/\D+/g, "");
   let digits = text.replace(/\D+/g, "");
   if (!digits) return null;
   if (!plus) {
     if (digits.startsWith("00")) digits = digits.slice(2);
-    else if (digits.startsWith("0")) digits = countryCode + digits.slice(1);
+    else if (digits.startsWith("0")) digits = cc + digits.slice(1);
+  }
+  // Strip trunk 0 typed right after the calling code (e.g. "+972 052-123-4567" -> "972521234567").
+  if (cc && digits.startsWith(`${cc}0`) && digits.length >= cc.length + 9) {
+    digits = cc + digits.slice(cc.length + 1);
   }
   return digits.length >= 8 && digits.length <= 15 ? digits : null;
 }
@@ -83,7 +116,7 @@ export function whatsappUrl(phone, text, countryCode) {
   return `https://api.whatsapp.com/send?phone=${digits}${text ? `&text=${encodeURIComponent(text)}` : ""}`;
 }
 
-const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
+const EMAIL_RE = /^[^\s\u0000-\u001F\u007F@<>()[\]\\,;:"'?&#=]+@[^\s\u0000-\u001F\u007F@<>()[\]\\,;:"'?&#=]+\.[^\s\u0000-\u001F\u007F@<>()[\]\\,;:"'?&#=]+$/;
 
 /** A mailto: link, or null for an invalid address. */
 export function mailtoUrl(email, subject, body) {

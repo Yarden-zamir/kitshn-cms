@@ -1,6 +1,6 @@
 import type { KvEntry, Revision } from "./client.js";
 import type { CmsDraftLoaded, DraftsConfig } from "./drafts.js";
-import type { CollectionSchema, Locale, SectionSchema } from "./schema.js";
+import type { CollectionSchema, Label, Locale, SectionSchema } from "./schema.js";
 
 /** Section id → section data. */
 export type CmsStore = Record<string, any>;
@@ -94,6 +94,8 @@ export interface CmsConfig {
   readonly trustedPreviewOrigins?: ReadonlyArray<string>;
   /** When true on an isolated PR preview host, skips editing the preview card's empty SiteDO and shows a non-intrusive standalone banner linking to `productionAdminUrl`. */
   readonly previewMode?: boolean;
+  /** Optional list of site pages offered in the Studio Live Preview page selector. */
+  readonly previewPages?: ReadonlyArray<string | { readonly path: string; readonly label?: Label }>;
   /** Production Content Studio URL shown in the standalone banner when `previewMode` is true. */
   readonly productionAdminUrl?: string;
   readonly [extra: string]: unknown;

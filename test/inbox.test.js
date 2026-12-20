@@ -33,27 +33,42 @@ test("filterRows by status and accent/niqqud/harakat-insensitive text values onl
   assert.deepEqual(filterRows(rows, { query: "SHALOM" }).map((r) => r.id), []);
   assert.deepEqual(filterRows(rows, { query: "שָׁלוֹם" }).map((r) => r.id), ["2"]);
   assert.deepEqual(filterRows(rows, { query: "bowl", status: "all" }).map((r) => r.id), ["4"]);
-  // Searches values only, not JSON keys like "message" or "itemsJson".
+  // Searches values only, not JSON keys like "message", "itemsJson" or "priceIls".
   assert.deepEqual(filterRows(rows, { query: "itemsJson" }).map((r) => r.id), []);
-  // Arabic harakat, alef, teh marbuta and alef maksura normalization.
+  assert.deepEqual(filterRows(rows, { query: "priceIls" }).map((r) => r.id), []);
+  // Multi-word queries require every term to match, and digit-stripped phone search matches formatted phones.
+  assert.deepEqual(filterRows(rows, { query: "dana hello" }).map((r) => r.id), ["1"]);
+  assert.deepEqual(filterRows(rows, { query: "dana missing" }).map((r) => r.id), []);
+  assert.deepEqual(filterRows(rows, { query: "0521234567" }).map((r) => r.id), ["2"]);
+  // Arabic harakat, alef, teh marbuta, alef maksura and Hebrew geresh/gershayim normalization.
   assert.equal(foldText("إِبْرَاهِيم"), foldText("ابراهيم"));
   assert.equal(foldText("مَدْرَسَة"), foldText("مدرسه"));
   assert.equal(foldText("مُوسَى"), foldText("موسي"));
+  assert.equal(foldText('ת"א'), foldText("תא"));
+  assert.equal(foldText("ת״א"), foldText("תא"));
+  assert.equal(foldText("ג׳ולי"), foldText("גולי"));
 });
 
 test("phone numbers and reply links", () => {
   assert.equal(normalizePhone("052-123-4567"), "972521234567");
   assert.equal(normalizePhone("+972 52 123 4567"), "972521234567");
+  assert.equal(normalizePhone("+972 052-123-4567"), "972521234567", "strips trunk 0 after country code");
+  assert.equal(normalizePhone("00972 052-123-4567"), "972521234567", "strips trunk 0 after 00-prefixed country code");
   assert.equal(normalizePhone("00972521234567"), "972521234567");
   assert.equal(normalizePhone("+1 (415) 555-0100"), "14155550100");
   assert.equal(normalizePhone("12"), null);
   assert.equal(normalizePhone(null), null);
   assert.equal(whatsappUrl("052-123-4567"), "https://api.whatsapp.com/send?phone=972521234567");
+  assert.equal(whatsappUrl("+972 052-123-4567"), "https://api.whatsapp.com/send?phone=972521234567");
   assert.equal(whatsappUrl("052-123-4567", "היי"), "https://api.whatsapp.com/send?phone=972521234567&text=%D7%94%D7%99%D7%99");
   assert.equal(whatsappUrl("abc"), null);
   assert.equal(mailtoUrl("dana@example.com", "Re: Tours"), "mailto:dana@example.com?subject=Re%3A%20Tours");
   assert.equal(mailtoUrl("not an email"), null);
-  assert.equal(mailtoUrl("a@b.co?bcc=x@y.z"), null, "no header injection");
+  assert.equal(mailtoUrl("a@b.co?bcc=x@y.z"), null, "no ? header injection");
+  assert.equal(mailtoUrl("a@b.co&body=hi"), null, "no & header injection");
+  assert.equal(mailtoUrl("a@b.co#frag"), null, "no # fragment injection");
+  assert.equal(mailtoUrl('a"b@c.co'), null, "no quote injection");
+  assert.equal(mailtoUrl("a@b.co\nBcc:x@y.z"), null, "no control char injection");
 });
 
 test("order lines from itemsJson", () => {

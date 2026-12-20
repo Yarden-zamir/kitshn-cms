@@ -38,6 +38,14 @@ export function editorReducer(state, action) {
       const current = { ...state.current, [action.sectionId]: action.value };
       return commit(state, current, without(state.resets, action.sectionId));
     }
+    case "revert-section": {
+      // Restores a pre-popover section snapshot without pushing a new undo entry onto past.
+      const current = { ...state.current, [action.sectionId]: action.value };
+      const resets = Array.isArray(action.resets) ? action.resets : without(state.resets, action.sectionId);
+      const past = Array.isArray(action.past) ? action.past : state.past;
+      const future = Array.isArray(action.future) ? action.future : state.future;
+      return { ...state, current, resets, past, future, lastKey: null };
+    }
     case "import": {
       const current = { ...state.current };
       let resets = state.resets;
@@ -158,6 +166,8 @@ export function createBackup(store, info = {}) {
   };
 }
 
+const FORBIDDEN_BACKUP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /**
  * Reads a backup (text or object). Returns the sections this site knows and the ids it ignored.
  * Throws an Error with `code: "invalid-backup"` for anything else.
@@ -171,14 +181,25 @@ export function parseBackup(input, config = {}) {
       throw Object.assign(new Error("This file is not valid JSON."), { code: "invalid-backup" });
     }
   }
-  if (!isPlainObject(data) || data.format !== BACKUP_FORMAT || !isPlainObject(data.sections))
-    throw Object.assign(new Error("This file is not a kitshn-cms backup."), { code: "invalid-backup" });
+  if (!isPlainObject(data) || data.format !== BACKUP_FORMAT || data.version !== 1 || !isPlainObject(data.sections))
+    throw Object.assign(new Error("This file is not a supported kitshn-cms backup."), { code: "invalid-backup" });
   const known = new Set([...(config.sections ?? []).map((s) => s.id), ...Object.keys(config.defaults ?? {})]);
   const sections = {};
   const ignored = [];
   for (const [id, value] of Object.entries(data.sections)) {
+    if (FORBIDDEN_BACKUP_KEYS.has(id)) {
+      ignored.push(id);
+      continue;
+    }
+    if (!isPlainObject(value))
+      throw Object.assign(new Error(`Backup section "${id}" must be an object.`), { code: "invalid-backup" });
     if (known.size === 0 || known.has(id)) sections[id] = value;
     else ignored.push(id);
   }
-  return { sections, ignored, exportedAt: typeof data.exportedAt === "string" ? data.exportedAt : null, site: data.site ?? null };
+  return {
+    sections,
+    ignored,
+    exportedAt: typeof data.exportedAt === "string" ? data.exportedAt : null,
+    site: typeof data.site === "string" ? data.site : null,
+  };
 }

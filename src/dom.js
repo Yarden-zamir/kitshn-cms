@@ -78,6 +78,7 @@ const UI_ICONS = {
   link: "M10 14a4 4 0 005.6.3l2.4-2.4a4 4 0 00-5.6-5.6L11 7.7M14 10a4 4 0 00-5.6-.3L6 12.1a4 4 0 005.6 5.6L13 16.3",
   send: "M20 4L11 13M20 4l-6 16-3-7-7-3z",
   branch: "M7 5a2 2 0 100 4 2 2 0 000-4zM7 15a2 2 0 100 4 2 2 0 000-4zM17 7a2 2 0 100 4 2 2 0 000-4zM7 9v6M17 11a4 4 0 01-4 4H7",
+  more: "M6 12a1 1 0 100-.01M12 12a1 1 0 100-.01M18 12a1 1 0 100-.01",
 };
 
 /** An editor icon by name. */
@@ -176,16 +177,35 @@ export function modalDialog(host, { title, body, actions, onClose, className }) 
   return { dialog, overlay, close };
 }
 
-/** A transient message in the corner of host. */
-export function toast(host, message, kind = "info", ms = 3200) {
+/** A transient message in the corner of host, with an optional action button (e.g. Undo). */
+export function toast(host, message, kind = "info", ms = 3200, action = null) {
   let stack = host.querySelector(":scope > .kcms-toasts");
   if (!stack) {
     stack = h("div", { class: "kcms-toasts", attrs: { "aria-live": "polite" } });
     host.append(stack);
   }
-  const el = h("div", { class: ["kcms-toast", `kcms-toast-${kind}`], role: kind === "error" ? "alert" : "status", text: message });
+  const el = h(
+    "div",
+    { class: ["kcms-toast", `kcms-toast-${kind}`, action && "has-action"], role: kind === "error" ? "alert" : "status" },
+    h("span", { text: message }),
+  );
+  let timer = 0;
+  if (action && typeof action.onClick === "function" && action.label) {
+    el.append(
+      h("button", {
+        type: "button",
+        class: "kcms-toast-action",
+        text: action.label,
+        onClick: () => {
+          if (timer) clearTimeout(timer);
+          el.remove();
+          action.onClick();
+        },
+      }),
+    );
+  }
   stack.append(el);
-  setTimeout(() => el.remove(), ms);
+  timer = setTimeout(() => el.remove(), ms);
   return el;
 }
 
@@ -200,27 +220,41 @@ export function downloadJson(filename, data) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+let activePickerCleanup = null;
+
 /** Opens the file picker. Resolves to the chosen files (empty when cancelled). */
 export function pickFiles({ accept = "image/*", multiple = false } = {}) {
+  if (activePickerCleanup) {
+    activePickerCleanup();
+    activePickerCleanup = null;
+  }
   return new Promise((resolve) => {
     let settled = false;
     let focusTimer = 0;
+    const supportsCancel =
+      typeof HTMLInputElement !== "undefined" &&
+      Boolean(HTMLInputElement.prototype) &&
+      "oncancel" in HTMLInputElement.prototype;
     const finish = (files) => {
       if (settled) return;
       settled = true;
+      if (activePickerCleanup === cancelPending) activePickerCleanup = null;
       if (focusTimer) clearTimeout(focusTimer);
       if (typeof window !== "undefined") window.removeEventListener("focus", onFocus);
       input.remove();
       resolve(files);
     };
+    const cancelPending = () => finish([]);
+    activePickerCleanup = cancelPending;
     const onFocus = () => {
       if (focusTimer) clearTimeout(focusTimer);
-      focusTimer = setTimeout(() => finish([...(input.files ?? [])]), 400);
+      // Legacy browsers without `oncancel`: give slow mobile/iCloud pickers ample time before settling.
+      focusTimer = setTimeout(() => finish([...(input.files ?? [])]), 5000);
     };
     const input = h("input", { type: "file", accept, multiple, style: { display: "none" } });
     input.addEventListener("change", () => finish([...(input.files ?? [])]));
     input.addEventListener("cancel", () => finish([]));
-    if (typeof window !== "undefined") window.addEventListener("focus", onFocus);
+    if (!supportsCancel && typeof window !== "undefined") window.addEventListener("focus", onFocus);
     document.body.append(input);
     input.click();
   });

@@ -28,12 +28,18 @@ function makeCtx(initial, extra = {}) {
     get(path) {
       return path ? getByPath(data, path) : data;
     },
+    getStore() {
+      return extra.store ?? { sec: data };
+    },
     set(path, value, opts) {
       sets.push({ path, value, opts });
       data = path ? setByPath(data, path, value) : value;
     },
     endTyping() {},
-    async upload(file) {
+    async upload(file, _field, opts) {
+      opts?.onStage?.("preparing");
+      opts?.onStage?.("uploading");
+      if (extra.uploadImpl) return extra.uploadImpl(file, opts);
       return { id: "u-new", src: "/_kitshn/uploads/u-new", width: 800, height: 600, filename: file.name };
     },
     getData: () => data,
@@ -292,4 +298,96 @@ test("youtube, email, phone, url dir, select fallback, primitive list (of) and i
   const heTab = biEl.querySelector('button[role="tab"][data-locale="he"]');
   assert.equal(heTab.classList.contains("has-error"), true);
   assert.equal(heTab.querySelector(".kcms-tab-error-dot").hidden, false);
+});
+
+test("optionsFrom dynamic select, multi-word/phone list search, filter pre-populate, >5 scroll strip and gallery Undo toast", () => {
+  env = installTestDom();
+  const store = {
+    categories: {
+      items: [
+        { id: "food", name: { en: "Food & Dining" } },
+        { id: "craft", name: { en: "Artisans" } },
+        { id: "tours", name: { en: "Guided Tours" } },
+        { id: "stays", name: { en: "Guesthouses" } },
+        { id: "music", name: { en: "Music" } },
+        { id: "nature", name: { en: "Nature" } },
+      ],
+    },
+  };
+  const listField = {
+    key: "places",
+    type: "list",
+    label: "Places",
+    itemLabel: "{locale}.name",
+    uniqueKey: "slug",
+    filterBy: "category",
+    fields: [
+      { key: "slug", type: "text", label: "Slug" },
+      {
+        key: "category",
+        type: "select",
+        label: "Category",
+        optionsFrom: { section: "categories", path: "items", valueKey: "id", labelKey: "name.{locale}" },
+      },
+      { key: "phone", type: "phone", label: "Phone" },
+      { type: "bilingual", locales: ["en"], fields: [{ key: "name", type: "text", label: "Name" }] },
+      { key: "photos", type: "gallery", label: "Photos" },
+    ],
+  };
+  const ctx = makeCtx(
+    {
+      places: [
+        { slug: "olive", category: "food", phone: "052-111-2222", en: { name: "Olive Kitchen" }, photos: [{ src: "/_kitshn/uploads/secret-token.jpg", alt: "Dish" }] },
+        { slug: "clay", category: "craft", phone: "054-333-4444", en: { name: "Clay Studio" }, photos: [] },
+        { slug: "a", category: "tours", phone: "", en: { name: "Trail A" }, photos: [] },
+        { slug: "b", category: "stays", phone: "", en: { name: "Inn B" }, photos: [] },
+        { slug: "c", category: "music", phone: "", en: { name: "Hall C" }, photos: [] },
+        { slug: "d", category: "nature", phone: "", en: { name: "Park D" }, photos: [] },
+      ],
+    },
+    { config: { locales: ["en"] }, store },
+  );
+
+  const el = renderField(ctx, listField, "places");
+  // >5 filter chips -> horizontal scroll strip class!
+  const filtersEl = el.querySelector(".kcms-list-filters");
+  assert.equal(filtersEl.classList.contains("is-scroll"), true);
+  assert.ok(filtersEl.textContent.includes("Food & Dining"), "filterBy chips resolved from optionsFrom");
+
+  // Select dropdown options resolved dynamically from categories section!
+  const catSelect = el.querySelector(".kcms-list-detail select");
+  assert.ok(catSelect.querySelectorAll("option").some((o) => o.value === "nature" && o.textContent === "Nature"));
+
+  // Search skips photo src URLs, matches digit-stripped phone, and auto-selects first visible item!
+  const search = el.querySelector(".kcms-search");
+  search.value = "secret-token";
+  search.dispatchEvent({ type: "input" });
+  assert.equal(el.querySelectorAll(".kcms-list-item").length, 0, "photos[].src is excluded from search");
+
+  search.value = "0543334444";
+  search.dispatchEvent({ type: "input" });
+  assert.equal(el.querySelectorAll(".kcms-list-item").length, 1, "digit-stripped phone search matches");
+  assert.equal(el.querySelector(".kcms-list-title").textContent, "Clay Studio", "auto-selected first visible match");
+
+  // Adding while filtered pre-populates filterBy field with the active filter!
+  search.value = "";
+  search.dispatchEvent({ type: "input" });
+  const craftChip = el.querySelectorAll(".kcms-list-filters .kcms-pill").find((p) => p.textContent.includes("Artisans"));
+  craftChip.click();
+  const addBtn = el.querySelector(".kcms-list-master > .kcms-btn");
+  addBtn.click();
+  assert.equal(ctx.getData().places.at(-1).category, "craft", "new item pre-populated with active filterBy category");
+
+  // Gallery delete shows an Undo toast that restores the deleted photo!
+  const galCtx = makeCtx({ photos: [{ src: "/a.jpg", alt: "First", caption: "Cap" }] });
+  const galEl = renderField(galCtx, { key: "photos", type: "gallery", label: "Photos" }, "photos");
+  // Visible field labels for Alt & Caption exist.
+  assert.equal(galEl.querySelectorAll(".kcms-gallery-field-label").length, 2);
+  galEl.querySelector(".kcms-gallery-card .kcms-btn-danger").click();
+  assert.equal(galCtx.getData().photos.length, 0);
+  const undoToastBtn = galCtx.host.querySelector(".kcms-toast-action");
+  assert.ok(undoToastBtn, "Undo toast action rendered after gallery delete");
+  undoToastBtn.click();
+  assert.equal(galCtx.getData().photos.length, 1, "Undo toast restored deleted photo");
+  assert.equal(galCtx.getData().photos[0].src, "/a.jpg");
 });

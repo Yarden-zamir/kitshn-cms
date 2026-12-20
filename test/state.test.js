@@ -135,6 +135,59 @@ test("backups round-trip and reject other files", () => {
   const parsed = parseBackup(text, { defaults });
   assert.deepEqual(parsed.sections, base);
   assert.deepEqual(parsed.ignored, ["stranger"]);
+  assert.equal(parsed.site, "Noam");
   assert.throws(() => parseBackup("{nope", {}), (e) => e.code === "invalid-backup");
   assert.throws(() => parseBackup({ format: "other", sections: {} }), (e) => e.code === "invalid-backup");
+});
+
+test("parseBackup rejects unsupported versions, non-plain-object sections and forbidden prototype keys", () => {
+  assert.throws(
+    () => parseBackup({ format: BACKUP_FORMAT, version: 2, sections: { home: { title: "X" } } }, { defaults }),
+    (e) => e.code === "invalid-backup",
+    "rejects future/unsupported backup version",
+  );
+  assert.throws(
+    () => parseBackup({ format: BACKUP_FORMAT, version: 1, sections: { home: "not-an-object" } }, { defaults }),
+    (e) => e.code === "invalid-backup",
+    "rejects non-plain-object section value",
+  );
+  assert.throws(
+    () => parseBackup({ format: BACKUP_FORMAT, version: 1, sections: { home: ["array"] } }, { defaults }),
+    (e) => e.code === "invalid-backup",
+    "rejects array section value",
+  );
+  // Even when config has no known sections (known.size === 0), prototype keys MUST be filtered out!
+  const raw = `{"format":${JSON.stringify(BACKUP_FORMAT)},"version":1,"site":"OtherSite","sections":{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"safe":{"title":"OK"}}}`;
+  const parsed = parseBackup(raw, {});
+  assert.equal(parsed.site, "OtherSite");
+  assert.deepEqual(Object.keys(parsed.sections), ["safe"]);
+  assert.equal(Object.hasOwn(parsed.sections, "__proto__"), false);
+  assert.equal(Object.hasOwn(parsed.sections, "constructor"), false);
+  assert.equal(Object.hasOwn(parsed.sections, "prototype"), false);
+  assert.deepEqual(parsed.ignored.sort(), ["__proto__", "constructor", "prototype"]);
+});
+
+test("revert-section restores pre-popover snapshot without pushing onto Undo history", () => {
+  let s = createEditorState({ base, defaults });
+  s = editorReducer(s, { type: "set", sectionId: "site", path: "phone", value: "2" });
+  const prePast = s.past;
+  const preFuture = s.future;
+  const preResets = s.resets;
+  const snap = structuredClone(s.current.home);
+
+  // User types inside inline popover, then cancels.
+  s = editorReducer(s, { type: "set", sectionId: "home", path: "title", value: "Temp Edit" });
+  assert.equal(s.current.home.title, "Temp Edit");
+  assert.equal(s.past.length, 2);
+
+  s = editorReducer(s, { type: "revert-section", sectionId: "home", value: snap, past: prePast, future: preFuture, resets: preResets });
+  assert.equal(s.current.home.title, "Published");
+  assert.equal(s.past.length, 1, "cancelled edit was not pushed onto past");
+  assert.equal(s.future.length, 0);
+
+  // Undo reverts the earlier site.phone change, NEVER resurrecting "Temp Edit"!
+  s = editorReducer(s, { type: "undo" });
+  assert.equal(s.current.home.title, "Published");
+  assert.equal(s.current.site.phone, "1");
+  assert.equal(canUndo(s), false);
 });

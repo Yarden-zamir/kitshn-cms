@@ -5,7 +5,7 @@ import { isHeicFile, isImageFile } from "./client.js";
 import { autosize, btn, confirmDialog, h, pickFiles, toast, uiIcon } from "./dom.js";
 import { foldText } from "./inbox.js";
 import { cloneJson, getByPath, isPlainObject, joinPath } from "./path.js";
-import { DEFAULT_LOCALES, defaultItemFor, fieldLabel, itemLabel, labelOf, localesOf, validateValue } from "./schema.js";
+import { DEFAULT_LOCALES, defaultItemFor, fieldLabel, itemLabel, labelOf, localesOf, resolveSelectOptions, validateValue } from "./schema.js";
 import { parseYouTubeId, youTubeThumbnailUrl } from "./widgets.js";
 
 let seq = 0;
@@ -51,8 +51,13 @@ function shell(ctx, field, controlId, control, opts = {}) {
   return el;
 }
 
+function validationConfig(ctx) {
+  const store = typeof ctx.getStore === "function" ? ctx.getStore() : ctx.config?.defaults;
+  return store ? { ...(ctx.config ?? {}), store } : ctx.config;
+}
+
 function checkValue(ctx, field, value, wrapper) {
-  wrapper.showErrors(validateValue(field, value, "", ctx.config));
+  wrapper.showErrors(validateValue(field, value, "", validationConfig(ctx)));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -186,10 +191,8 @@ function renderBoolean(ctx, field, path, opts = {}) {
 function renderSelect(ctx, field, path, opts = {}) {
   const id = uid();
   const value = ctx.get(path);
-  const normalized = (field.options ?? []).map((o) => ({
-    value: typeof o === "object" ? o.value : o,
-    label: typeof o === "object" ? labelOf(o.label, ctx.locale) || o.value : o,
-  }));
+  const storeData = typeof ctx.getStore === "function" ? ctx.getStore() : ctx.config?.defaults;
+  const normalized = resolveSelectOptions(field, storeData, ctx.config, ctx.locale);
   const known = normalized.some((o) => o.value === value);
   const fallbackOption = !known
     ? value === undefined || value === null || value === ""
@@ -304,6 +307,12 @@ function uploadStatus(ctx) {
   );
   return {
     el: bar,
+    preparing(done, total) {
+      bar.hidden = false;
+      bar.classList.remove("is-error");
+      bar.querySelector(".kcms-progress-fill").style.width = `${Math.round(((done + 0.25) / total) * 100)}%`;
+      bar.querySelector(".kcms-progress-text").textContent = ctx.t("preparingPhoto", { done: done + 1, total });
+    },
     show(done, total) {
       bar.hidden = false;
       bar.classList.remove("is-error");
@@ -351,29 +360,30 @@ function clearedImageMeta(cur) {
 }
 
 /**
- * Renders either a plain string input or per-locale inputs when `value` is a localized `{ en, he, ar }` object,
- * preserving sibling locales on every edit.
+ * Renders either a plain string input or per-locale inputs when `value` is a localized `{ en, he, ar }` object
+ * (or when `forceLocalized` is true), preserving sibling locales on every edit.
  */
-function localizedTextInput(ctx, { value, label, compact = false, getLatest, onWrite, coalesceBase }) {
-  if (isPlainObject(value)) {
-    const locales = [...new Set([...(ctx.config?.locales ?? DEFAULT_LOCALES), ...Object.keys(value)])].filter(Boolean);
+function localizedTextInput(ctx, { value, label, compact = false, showCompactLabel = false, forceLocalized = false, getLatest, onWrite, coalesceBase }) {
+  if (isPlainObject(value) || forceLocalized) {
+    const obj = isPlainObject(value) ? value : typeof value === "string" && value ? { [ctx.locale]: value } : {};
+    const locales = [...new Set([...(ctx.config?.locales ?? DEFAULT_LOCALES), ...Object.keys(obj)])].filter(Boolean);
     return h(
       "div",
       { class: ["kcms-loc-inputs", compact && "is-compact"] },
-      !compact && h("div", { class: "kcms-sublabel", text: label }),
+      compact ? showCompactLabel && h("div", { class: "kcms-gallery-field-label", text: label }) : h("div", { class: "kcms-sublabel", text: label }),
       locales.map((loc) => {
         const inpId = uid();
         const inp = h("input", {
           id: inpId,
           class: ["kcms-input", compact && "kcms-input-sm"],
           type: "text",
-          value: typeof value[loc] === "string" ? value[loc] : "",
+          value: typeof obj[loc] === "string" ? obj[loc] : "",
           placeholder: compact ? `${label} (${loc.toUpperCase()})` : "",
           attrs: { lang: loc, dir: localeDir(loc), "aria-label": `${label} (${localeName(loc)})` },
         });
         inp.addEventListener("input", () => {
           const latest = getLatest();
-          const base = isPlainObject(latest) ? latest : {};
+          const base = isPlainObject(latest) ? latest : typeof latest === "string" && latest ? { [ctx.locale]: latest } : {};
           onWrite({ ...base, [loc]: inp.value }, `${coalesceBase}.${loc}`);
         });
         inp.addEventListener("blur", () => ctx.endTyping());
@@ -393,11 +403,14 @@ function localizedTextInput(ctx, { value, label, compact = false, getLatest, onW
     type: "text",
     value: typeof value === "string" ? value : "",
     placeholder: compact ? label : undefined,
-    attrs: { "aria-label": compact ? label : undefined },
+    attrs: { "aria-label": compact && !showCompactLabel ? label : undefined },
   });
   inp.addEventListener("input", () => onWrite(inp.value, coalesceBase));
   inp.addEventListener("blur", () => ctx.endTyping());
-  if (compact) return inp;
+  if (compact && !showCompactLabel) return inp;
+  if (compact && showCompactLabel) {
+    return h("div", { class: "kcms-gallery-field" }, h("label", { class: "kcms-gallery-field-label", attrs: { for: inpId }, text: label }), inp);
+  }
   return h("div", { class: "kcms-img-text-group" }, h("label", { class: "kcms-sublabel", attrs: { for: inpId }, text: label }), inp);
 }
 
@@ -412,15 +425,21 @@ function renderImage(ctx, field, path) {
   };
   async function uploadSingle(file) {
     if (!file || busy) return;
-    if (!(isImageFile(file) || (await isHeicFile(file)))) {
-      toast(ctx.host, ctx.t("noSupportedPhotos"), "error");
-      return;
-    }
     busy = true;
     draw();
-    status.show(0, 1);
+    status.preparing(0, 1);
     try {
-      const up = await ctx.upload(file, field);
+      if (!(isImageFile(file) || (await isHeicFile(file)))) {
+        status.hide();
+        toast(ctx.host, ctx.t("noSupportedPhotos"), "error");
+        return;
+      }
+      const up = await ctx.upload(file, field, {
+        onStage: (stage) => {
+          if (stage === "preparing") status.preparing(0, 1);
+          else if (stage === "uploading") status.show(0, 1);
+        },
+      });
       const cur = imageValue(ctx.get(path));
       write({ ...cur, src: up.src, width: up.width ?? undefined, height: up.height ?? undefined, uploadId: up.id });
       status.hide();
@@ -455,10 +474,14 @@ function renderImage(ctx, field, path) {
       const cur = clearedImageMeta(imageValue(ctx.get(path)));
       write({ ...cur, src: nextSrc });
     });
+    const urlDetailsKey = `details:${path}:url`;
+    const urlDetails = h("details", { class: "kcms-details", open: Boolean(ctx.ui.get(urlDetailsKey)) }, h("summary", { text: ctx.t("imageUrl") }), url);
+    urlDetails.addEventListener("toggle", () => ctx.ui.set(urlDetailsKey, urlDetails.open));
     const altControl = !srcOnly
       ? localizedTextInput(ctx, {
           value: v.alt,
           label: ctx.t("altText"),
+          forceLocalized: Boolean(field.localizedAlt),
           getLatest: () => imageValue(ctx.get(path)).alt,
           onWrite: (nextAlt, coalesce) => {
             ctx.set(path, { ...imageValue(ctx.get(path)), alt: nextAlt }, { coalesce });
@@ -497,7 +520,7 @@ function renderImage(ctx, field, path) {
         ),
         status.el,
         altControl,
-        h("details", { class: "kcms-details" }, h("summary", { text: ctx.t("imageUrl") }), url),
+        urlDetails,
       ),
     );
   }
@@ -509,6 +532,7 @@ function renderGallery(ctx, field, path) {
   const box = h("div", { class: "kcms-gallery" });
   const status = uploadStatus(ctx);
   const captions = field.captions !== false;
+  const captionLabelText = labelOf(field.captionLabel, ctx.locale) || ctx.t("caption");
   let busy = false;
   const list = () => (Array.isArray(ctx.get(path)) ? ctx.get(path).map(imageValue) : []);
   const write = (next) => {
@@ -524,28 +548,43 @@ function renderGallery(ctx, field, path) {
   };
   async function uploadMany(files) {
     if (!files.length || busy) return;
-    const images = [];
-    for (const f of files) if (isImageFile(f) || (await isHeicFile(f))) images.push(f);
-    if (!images.length) {
-      toast(ctx.host, ctx.t("noSupportedPhotos"), "error");
-      return;
-    }
     busy = true;
     draw();
+    status.preparing(0, files.length);
+    const failed = [];
     try {
+      const images = [];
+      for (const f of files) if (isImageFile(f) || (await isHeicFile(f))) images.push(f);
+      if (!images.length) {
+        status.hide();
+        toast(ctx.host, ctx.t("noSupportedPhotos"), "error");
+        return;
+      }
       for (let i = 0; i < images.length; i++) {
-        status.show(i, images.length);
+        status.preparing(i, images.length);
         try {
-          const up = await ctx.upload(images[i], field);
+          const up = await ctx.upload(images[i], field, {
+            onStage: (stage) => {
+              if (stage === "preparing") status.preparing(i, images.length);
+              else if (stage === "uploading") status.show(i, images.length);
+            },
+          });
           const item = { src: up.src, alt: "", width: up.width ?? undefined, height: up.height ?? undefined, uploadId: up.id };
           if (captions) item.caption = "";
           write([...list(), item]);
         } catch (error) {
-          status.error(uploadErrorMessage(ctx, error, images[i]));
-          return;
+          failed.push({ name: images[i]?.name || `#${i + 1}`, message: uploadErrorMessage(ctx, error, images[i]) });
         }
       }
-      status.hide();
+      if (failed.length === 1) {
+        status.error(failed[0].message);
+      } else if (failed.length > 1) {
+        const msg = ctx.t("uploadPartialFailed", { names: failed.map((f) => f.name).join(", ") });
+        status.error(msg);
+        toast(ctx.host, msg, "error", 6000);
+      } else {
+        status.hide();
+      }
     } finally {
       busy = false;
       draw();
@@ -555,15 +594,21 @@ function renderGallery(ctx, field, path) {
     if (busy) return;
     const [file] = await pickFiles({ accept: IMAGE_ACCEPT, multiple: false });
     if (!file) return;
-    if (!(isImageFile(file) || (await isHeicFile(file)))) {
-      toast(ctx.host, ctx.t("noSupportedPhotos"), "error");
-      return;
-    }
     busy = true;
     draw();
-    status.show(0, 1);
+    status.preparing(0, 1);
     try {
-      const up = await ctx.upload(file, field);
+      if (!(isImageFile(file) || (await isHeicFile(file)))) {
+        status.hide();
+        toast(ctx.host, ctx.t("noSupportedPhotos"), "error");
+        return;
+      }
+      const up = await ctx.upload(file, field, {
+        onStage: (stage) => {
+          if (stage === "preparing") status.preparing(0, 1);
+          else if (stage === "uploading") status.show(0, 1);
+        },
+      });
       const next = list();
       if (index >= 0 && index < next.length) {
         next[index] = { ...next[index], src: up.src, width: up.width ?? undefined, height: up.height ?? undefined, uploadId: up.id };
@@ -592,6 +637,8 @@ function renderGallery(ctx, field, path) {
         value: item.alt,
         label: ctx.t("altText"),
         compact: true,
+        showCompactLabel: true,
+        forceLocalized: Boolean(field.localizedAlt),
         getLatest: () => list()[i]?.alt,
         onWrite: (nextAlt, coalesce) => {
           const cur = list()[i];
@@ -602,8 +649,10 @@ function renderGallery(ctx, field, path) {
       const captionControl = captions
         ? localizedTextInput(ctx, {
             value: item.caption,
-            label: ctx.t("caption"),
+            label: captionLabelText,
             compact: true,
+            showCompactLabel: true,
+            forceLocalized: Boolean(field.localizedCaption),
             getLatest: () => list()[i]?.caption,
             onWrite: (nextCap, coalesce) => {
               const cur = list()[i];
@@ -627,11 +676,22 @@ function renderGallery(ctx, field, path) {
         h(
           "div",
           { class: "kcms-row-actions" },
-          btn(ctx.t("moveEarlier"), () => move(i, i - 1), { icon: "start", iconOnly: true, disabled: i === 0, class: "kcms-flip-rtl" }),
-          btn(ctx.t("moveLater"), () => move(i, i + 1), { icon: "end", iconOnly: true, disabled: i === items.length - 1, class: "kcms-flip-rtl" }),
+          btn(ctx.t("moveEarlier"), () => move(i, i - 1), { icon: "start", iconOnly: true, disabled: i === 0, class: "kcms-flip-rtl kcms-gallery-move" }),
+          btn(ctx.t("moveLater"), () => move(i, i + 1), { icon: "end", iconOnly: true, disabled: i === items.length - 1, class: "kcms-flip-rtl kcms-gallery-move" }),
           btn(ctx.t("replacePhoto"), () => replaceAt(i), { icon: "upload", iconOnly: true, disabled: busy }),
           btn(ctx.t("setCover"), () => move(i, 0), { icon: "star", iconOnly: true, disabled: i === 0 }),
-          btn(ctx.t("remove"), () => write(list().filter((_, k) => k !== i)), { icon: "trash", iconOnly: true, variant: "danger", disabled: busy }),
+          btn(
+            ctx.t("remove"),
+            () => {
+              const prev = list();
+              write(prev.filter((_, k) => k !== i));
+              toast(ctx.host, ctx.t("photoRemoved"), "info", 5000, {
+                label: ctx.t("undo"),
+                onClick: () => write(prev),
+              });
+            },
+            { icon: "trash", iconOnly: true, variant: "danger", disabled: busy },
+          ),
         ),
       );
       // Prevent text selection inside alt/caption inputs from starting a card drag.
@@ -678,7 +738,7 @@ function renderGallery(ctx, field, path) {
       "div",
       { class: "kcms-dropzone" },
       uiIcon("upload", 22),
-      h("span", { text: ctx.t("dropPhotos") }),
+      h("span", { class: "kcms-dropzone-hint", text: ctx.t("dropPhotos") }),
       btn(ctx.t("chooseFiles"), async () => uploadMany(await pickFiles({ accept: IMAGE_ACCEPT, multiple: true })), { variant: "ghost", disabled: busy }),
     );
     drop.addEventListener("dragover", (e) => {
@@ -711,24 +771,39 @@ function renderObject(ctx, field, path) {
   const label = fieldLabel(field, ctx.locale);
   const body = renderFields(ctx, field.fields ?? [], path);
   if (!label) return h("div", { class: "kcms-object" }, body);
-  return h(
+  const uiKey = `details:${path}`;
+  const isOpen = ctx.ui.has(uiKey) ? Boolean(ctx.ui.get(uiKey)) : !field.collapsed;
+  const el = h(
     "details",
-    { class: "kcms-object kcms-field", open: !field.collapsed, dataset: { kcmsPath: path } },
+    { class: "kcms-object kcms-field", open: isOpen, dataset: { kcmsPath: path } },
     h("summary", { class: "kcms-object-title", text: label }),
     labelOf(field.help, ctx.locale) && h("p", { class: "kcms-help", text: labelOf(field.help, ctx.locale) }),
     body,
   );
+  el.addEventListener("toggle", () => ctx.ui.set(uiKey, el.open));
+  return el;
+}
+
+function stripFieldRequired(fields) {
+  return (fields ?? []).map((f) => {
+    const next = f.required ? { ...f, required: false } : { ...f };
+    if (next.fields) next.fields = stripFieldRequired(next.fields);
+    return next;
+  });
 }
 
 function renderBilingual(ctx, field, path) {
   const locales = localesOf(field, ctx.config);
   const uiKey = `bilingual:${path}`;
   let active = ctx.ui.get(uiKey) ?? (locales.includes(ctx.locale) ? ctx.locale : locales[0]);
+  const reqLocales = Array.isArray(field.requiredLocales) ? field.requiredLocales : null;
+  const relaxPerLocale = Boolean(field.requireOneOf);
   const columns = locales.map((loc) => {
     const locPath = joinPath(path, loc);
+    const locRequired = !relaxPerLocale && (!reqLocales || reqLocales.includes(loc));
     const inner = field.fields
-      ? renderFields(ctx, field.fields, locPath)
-      : renderField(ctx, { ...(field.of ?? { type: "text" }), key: loc, label: localeName(loc), required: field.required }, locPath);
+      ? renderFields(ctx, locRequired ? field.fields : stripFieldRequired(field.fields), locPath)
+      : renderField(ctx, { ...(field.of ?? { type: "text" }), key: loc, label: localeName(loc), required: Boolean(field.required && locRequired) }, locPath);
     return h(
       "div",
       { class: ["kcms-locale", loc === active && "is-active"], lang: loc, dir: localeDir(loc), dataset: { locale: loc } },
@@ -820,23 +895,35 @@ function deduplicateAddedItem(field, items, item) {
   return { ...item, [key]: candidate };
 }
 
-function collectValues(node, out) {
-  if (typeof node === "string" || typeof node === "number" || typeof node === "boolean") {
+const SKIP_SEARCH_KEYS = new Set(["src", "width", "height", "uploadId"]);
+
+function collectValues(node, out, digitOut) {
+  if (typeof node === "string") {
+    out.push(node);
+    const d = node.replace(/\D+/g, "");
+    if (d.length >= 6) digitOut.push(d);
+    return;
+  }
+  if (typeof node === "number") {
     out.push(String(node));
     return;
   }
   if (!node || typeof node !== "object") return;
   if (Array.isArray(node)) {
-    for (const item of node) collectValues(item, out);
+    for (const item of node) collectValues(item, out, digitOut);
     return;
   }
-  for (const v of Object.values(node)) collectValues(v, out);
+  for (const [k, v] of Object.entries(node)) {
+    if (SKIP_SEARCH_KEYS.has(k)) continue;
+    collectValues(v, out, digitOut);
+  }
 }
 
-function itemSearchText(item) {
+function itemSearchData(item) {
   const parts = [];
-  collectValues(item, parts);
-  return foldText(parts.join(" "));
+  const digits = [];
+  collectValues(item, parts, digits);
+  return { text: foldText(parts.join(" ")), digits: digits.join(" ") };
 }
 
 function findFieldByKey(fields, key) {
@@ -934,6 +1021,9 @@ function renderList(ctx, field, path) {
     () => {
       const all = items();
       const added = deduplicateAddedItem(field, all, defaultItemFor(field, ctx.config));
+      if (field.filterBy && state.filter && isPlainObject(added)) {
+        added[field.filterBy] = state.filter;
+      }
       state.query = "";
       state.filter = "";
       searchInput.value = "";
@@ -949,6 +1039,7 @@ function renderList(ctx, field, path) {
   let masterButtons = [];
   let upBtn = null;
   let downBtn = null;
+  let reorderHintEl = null;
 
   const syncReorderButtons = () => {
     const all = items();
@@ -962,11 +1053,14 @@ function renderList(ctx, field, path) {
       downBtn.disabled = filtered || i >= all.length - 1;
       downBtn.title = filtered ? ctx.t("reorderDisabledFiltered") : ctx.t("moveDown");
     }
+    if (reorderHintEl) reorderHintEl.hidden = !filtered;
   };
 
   searchInput.addEventListener("input", () => {
     state.query = searchInput.value;
-    drawMaster();
+    const prevSel = state.selected;
+    drawMaster({ autoSelect: true });
+    if (state.selected !== prevSel) drawDetail();
     syncReorderButtons();
   });
 
@@ -982,10 +1076,9 @@ function renderList(ctx, field, path) {
     const seen = new Map();
     const schemaField = findFieldByKey(field.fields, field.filterBy);
     if (schemaField && schemaField.type === "select") {
-      for (const opt of schemaField.options ?? []) {
-        const val = typeof opt === "object" ? opt.value : opt;
-        const lbl = typeof opt === "object" ? labelOf(opt.label, ctx.locale) || val : opt;
-        if (val !== "" && !seen.has(val)) seen.set(val, lbl);
+      const storeData = typeof ctx.getStore === "function" ? ctx.getStore() : ctx.config?.defaults;
+      for (const opt of resolveSelectOptions(schemaField, storeData, ctx.config, ctx.locale)) {
+        if (opt.value !== "" && !seen.has(opt.value)) seen.set(opt.value, opt.label);
       }
     }
     for (const item of all) {
@@ -1000,7 +1093,12 @@ function renderList(ctx, field, path) {
     return [...seen.entries()].map(([value, label]) => ({ value, label }));
   }
 
-  function drawMaster() {
+  function scrollPaneTop() {
+    const paneEl = typeof box.closest === "function" ? box.closest(".kcms-pane") : null;
+    if (paneEl) paneEl.scrollTop = 0;
+  }
+
+  function drawMaster({ autoSelect = false, focusFilterValue = null, focusSelectedItem = false } = {}) {
     const all = items();
     if (state.selected >= all.length) state.selected = all.length - 1;
     if (all.length === 0) state.mobileDetail = false;
@@ -1010,10 +1108,12 @@ function renderList(ctx, field, path) {
     if (searchInput.value !== state.query) searchInput.value = state.query;
 
     const q = foldText(state.query).trim();
+    const terms = q ? q.split(/\s+/).filter(Boolean) : [];
     const activeFilter = state.filter;
-    const visible = all
-      .map((item, i) => ({ item, i }))
-      .filter(({ item }) => {
+    let visible = all
+      .map((item, i) => ({ item, i, rank: 2 }))
+      .filter((entry) => {
+        const { item, i } = entry;
         if (field.filterBy && activeFilter) {
           let fv;
           try {
@@ -1023,9 +1123,27 @@ function renderList(ctx, field, path) {
           }
           if (String(fv ?? "") !== activeFilter) return false;
         }
-        if (!q) return true;
-        return itemSearchText(item).includes(q);
+        if (!terms.length) return true;
+        const data = itemSearchData(item);
+        const matches = terms.every((term) => {
+          if (data.text.includes(term)) return true;
+          const td = term.replace(/\D+/g, "");
+          return td.length >= 4 && data.digits.includes(td);
+        });
+        if (!matches) return false;
+        const lbl = foldText(labelFor(item, i));
+        if (lbl.startsWith(q)) entry.rank = 0;
+        else if (terms.every((term) => lbl.includes(term))) entry.rank = 1;
+        return true;
       });
+
+    if (terms.length) {
+      visible.sort((a, b) => a.rank - b.rank || a.i - b.i);
+    }
+
+    if (autoSelect && visible.length > 0 && !visible.some((v) => v.i === state.selected)) {
+      state.selected = visible[0].i;
+    }
 
     countBadge.textContent = ctx.t("matchCount", { shown: visible.length, total: all.length });
     countBadge.hidden = !all.length;
@@ -1034,6 +1152,7 @@ function renderList(ctx, field, path) {
       const opts = filterOptions(all);
       if (state.filter && !opts.some((o) => o.value === state.filter)) state.filter = "";
       filterWrap.hidden = opts.length === 0;
+      filterWrap.classList.toggle("is-scroll", opts.length > 5);
       if (opts.length > 0) {
         const counts = new Map();
         for (const item of all) {
@@ -1045,19 +1164,23 @@ function renderList(ctx, field, path) {
           }
           if (typeof fv === "string" && fv) counts.set(fv, (counts.get(fv) ?? 0) + 1);
         }
-        filterWrap.replaceChildren(
+        const activateFilter = (nextVal) => {
+          const prevSel = state.selected;
+          state.filter = nextVal;
+          drawMaster({ autoSelect: true, focusFilterValue: nextVal });
+          if (state.selected !== prevSel) drawDetail();
+          syncReorderButtons();
+        };
+        const chipButtons = [
           h(
             "button",
             {
               type: "button",
               role: "tab",
               class: "kcms-pill kcms-pill-sm",
+              dataset: { filterVal: "" },
               attrs: { "aria-selected": String(!state.filter) },
-              onClick: () => {
-                state.filter = "";
-                drawMaster();
-                syncReorderButtons();
-              },
+              onClick: () => activateFilter(""),
             },
             h("span", { text: ctx.t("all") }),
             h("span", { class: "kcms-pill-count", text: String(all.length) }),
@@ -1069,18 +1192,20 @@ function renderList(ctx, field, path) {
                 type: "button",
                 role: "tab",
                 class: "kcms-pill kcms-pill-sm",
+                dataset: { filterVal: opt.value },
                 attrs: { "aria-selected": String(state.filter === opt.value) },
-                onClick: () => {
-                  state.filter = state.filter === opt.value ? "" : opt.value;
-                  drawMaster();
-                  syncReorderButtons();
-                },
+                onClick: () => activateFilter(state.filter === opt.value ? "" : opt.value),
               },
               h("span", { text: opt.label }),
               h("span", { class: "kcms-pill-count", text: String(counts.get(opt.value) ?? 0) }),
             ),
           ),
-        );
+        ];
+        filterWrap.replaceChildren(...chipButtons);
+        if (focusFilterValue !== null) {
+          const targetChip = chipButtons.find((b) => b.dataset.filterVal === focusFilterValue);
+          targetChip?.focus?.({ preventScroll: true });
+        }
       }
     }
 
@@ -1098,10 +1223,12 @@ function renderList(ctx, field, path) {
                 class: ["kcms-list-item", i === state.selected && "is-selected"],
                 attrs: { "aria-selected": String(i === state.selected) },
                 onClick: () => {
+                  const wasMobileMaster = !state.mobileDetail;
                   state.selected = i;
                   state.mobileDetail = true;
-                  drawMaster();
+                  drawMaster({ focusSelectedItem: true });
                   drawDetail();
+                  if (wasMobileMaster) scrollPaneTop();
                 },
               },
               thumb ? h("img", { src: thumb, alt: "", loading: "lazy" }) : h("span", { class: "kcms-list-n", text: String(i + 1) }),
@@ -1113,6 +1240,9 @@ function renderList(ctx, field, path) {
         : [h("p", { class: "kcms-empty", text: all.length ? ctx.t("noResults") : ctx.t("noItems") })]),
     );
     itemsBox.scrollTop = prevScroll;
+    if (focusSelectedItem && masterButtons[state.selected]) {
+      masterButtons[state.selected].focus?.({ preventScroll: true });
+    }
   }
 
   function drawDetail() {
@@ -1121,6 +1251,7 @@ function renderList(ctx, field, path) {
     const i = state.selected;
     upBtn = null;
     downBtn = null;
+    reorderHintEl = null;
     box.classList.toggle("is-detail-mobile", Boolean(state.mobileDetail && all.length > 0));
     if (i >= 0 && i < all.length) {
       detailHost.classList.remove("kcms-empty");
@@ -1154,10 +1285,12 @@ function renderList(ctx, field, path) {
         },
         { icon: "down", iconOnly: true, disabled: isFiltered() || i === all.length - 1 },
       );
+      reorderHintEl = h("p", { class: "kcms-help kcms-reorder-hint", hidden: !isFiltered(), text: ctx.t("reorderDisabledFiltered") });
       syncReorderButtons();
       const detailCtx = {
         ...ctx,
         set: (p, v, o) => {
+          state.mobileDetail = true;
           ctx.set(p, v, o);
           const updated = items()[i];
           const nextName = labelFor(updated, i);
@@ -1183,6 +1316,17 @@ function renderList(ctx, field, path) {
           }
           if (field.filterBy && (p === joinPath(joinPath(path, i), field.filterBy) || p.endsWith(`.${field.filterBy}`))) {
             drawMaster();
+          }
+          if (field.uniqueKey && p === joinPath(joinPath(path, i), field.uniqueKey)) {
+            const curVal = typeof v === "string" ? v.trim() : "";
+            const dup = Boolean(
+              curVal &&
+                items().some((other, idx) => idx !== i && isPlainObject(other) && typeof other[field.uniqueKey] === "string" && other[field.uniqueKey].trim() === curVal),
+            );
+            const fieldEl = detailHost.querySelector(`[data-kcms-path="${p}"]`);
+            if (fieldEl && typeof fieldEl.showErrors === "function" && dup) {
+              fieldEl.showErrors([{ message: "duplicate-key" }]);
+            }
           }
         },
       };
@@ -1221,6 +1365,7 @@ function renderList(ctx, field, path) {
             ),
           ),
         ),
+        reorderHintEl,
         renderFields(detailCtx, field.fields ?? [], joinPath(path, i)),
       );
     } else {

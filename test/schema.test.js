@@ -10,8 +10,10 @@ import {
   humanize,
   itemLabel,
   labelOf,
+  resolveSelectOptions,
   validateFields,
   validateSchema,
+  validateSection,
   validateValue,
 } from "../src/schema.js";
 
@@ -89,7 +91,12 @@ test("validateValue codes", () => {
   assert.deepEqual(validateValue({ type: "url" }, "/contact", "u"), []);
   assert.deepEqual(validateValue({ type: "url" }, "https://wa.me/972", "u"), []);
   assert.deepEqual(validateValue({ type: "email" }, "not-an-email", "e"), [{ path: "e", message: "invalid-email" }]);
+  assert.deepEqual(validateValue({ type: "email" }, "a@b.co?body=evil", "e"), [{ path: "e", message: "invalid-email" }]);
+  assert.deepEqual(validateValue({ type: "email" }, "a@b.co&subject=evil", "e"), [{ path: "e", message: "invalid-email" }]);
+  assert.deepEqual(validateValue({ type: "email" }, "a@b.co#frag", "e"), [{ path: "e", message: "invalid-email" }]);
   assert.deepEqual(validateValue({ type: "email" }, "owner@example.com", "e"), []);
+  assert.deepEqual(validateValue({ type: "text", pattern: "^[a-z0-9-]+$" }, "Bad Slug!", "slug"), [{ path: "slug", message: "invalid-pattern" }]);
+  assert.deepEqual(validateValue({ type: "text", pattern: "^[a-z0-9-]+$" }, "good-slug-2", "slug"), []);
   assert.deepEqual(validateValue({ type: "phone" }, "abc", "p"), [{ path: "p", message: "invalid-phone" }]);
   assert.deepEqual(validateValue({ type: "phone" }, "+972 52-123-4567", "p"), []);
   assert.deepEqual(validateValue({ type: "youtube" }, "https://example.com/nope", "y"), [{ path: "y", message: "invalid-youtube" }]);
@@ -136,4 +143,75 @@ test("labels and item names", () => {
   assert.equal(itemLabel({ type: "list", fields: [] }, { slug: "s" }, 0), "s");
   assert.equal(itemLabel({ type: "list", fields: [] }, {}, 4), "#5");
   assert.equal(itemLabel({ type: "list", fields: [], itemLabel: (it) => it.q }, { q: "Q?" }, 0), "Q?");
+});
+
+test("duplicate uniqueKey, requireOneOf / requiredLocales, and optionsFrom dynamic select validation", () => {
+  // Duplicate uniqueKey validation on lists.
+  const listWithUnique = {
+    key: "items",
+    type: "list",
+    uniqueKey: "slug",
+    fields: [{ key: "slug", type: "text", required: true }],
+  };
+  assert.deepEqual(
+    validateValue(listWithUnique, [{ slug: "alpha" }, { slug: "beta" }, { slug: "alpha" }], "items"),
+    [{ path: "items[2].slug", message: "duplicate-key" }],
+  );
+  assert.deepEqual(validateValue(listWithUnique, [{ slug: "alpha" }, { slug: "beta" }], "items"), []);
+
+  // Bilingual requireOneOf & requiredLocales allow optional secondary locales to stay empty.
+  const biOneOf = { key: "title", type: "bilingual", locales: ["he", "ar"], required: true, requireOneOf: ["he", "ar"] };
+  assert.deepEqual(validateValue(biOneOf, { he: "שלום", ar: "" }, "title"), []);
+  assert.deepEqual(validateValue(biOneOf, { he: "", ar: "" }, "title"), [{ path: "title.he", message: "required" }]);
+
+  const biReqLoc = { key: "name", type: "bilingual", locales: ["he", "ar"], required: true, requiredLocales: ["he"] };
+  assert.deepEqual(validateValue(biReqLoc, { he: "מאפייה", ar: "" }, "name"), []);
+  assert.deepEqual(validateValue(biReqLoc, { he: "", ar: "مخبز" }, "name"), [{ path: "name.he", message: "required" }]);
+
+  // optionsFrom dynamic select options resolve from another section in storeData!
+  const dynCfg = {
+    locales: ["he", "ar"],
+    sections: [
+      {
+        id: "categories",
+        fields: [{ key: "items", type: "list", fields: [{ key: "id", type: "text" }, { key: "name", type: "bilingual" }] }],
+      },
+      {
+        id: "businesses",
+        fields: [
+          {
+            key: "items",
+            type: "list",
+            fields: [
+              {
+                key: "category",
+                type: "select",
+                optionsFrom: { section: "categories", path: "items", valueKey: "id", labelKey: "name.{locale}" },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(validateSchema(dynCfg), []);
+  const storeData = {
+    categories: {
+      items: [
+        { id: "food", name: { he: "אוכל", ar: "طعام" } },
+        { id: "newly-added", name: { he: "חדש", ar: "جديد" } },
+      ],
+    },
+    businesses: {
+      items: [{ category: "newly-added" }, { category: "deleted-cat" }],
+    },
+  };
+  const catField = dynCfg.sections[1].fields[0].fields[0];
+  const resolvedHe = resolveSelectOptions(catField, storeData, dynCfg, "he");
+  assert.deepEqual(resolvedHe, [
+    { value: "food", label: "אוכל" },
+    { value: "newly-added", label: "חדש" },
+  ]);
+  const probs = validateSection(dynCfg.sections[1], storeData.businesses, dynCfg, storeData);
+  assert.deepEqual(probs, [{ path: "items[1].category", message: "invalid-option" }]);
 });

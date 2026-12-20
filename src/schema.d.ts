@@ -35,6 +35,8 @@ interface BaseField {
 export interface TextField extends BaseField {
   readonly type: "text";
   readonly maxLength?: number;
+  /** Optional regular expression pattern the value must match when non-empty. */
+  readonly pattern?: string;
   /** Text direction of the input, for a field that always holds one language. */
   readonly dir?: "ltr" | "rtl" | "auto";
 }
@@ -42,6 +44,7 @@ export interface TextareaField extends BaseField {
   readonly type: "textarea";
   readonly rows?: number;
   readonly maxLength?: number;
+  readonly pattern?: string;
   readonly dir?: "ltr" | "rtl" | "auto";
 }
 /** An array of strings, one per paragraph. */
@@ -76,9 +79,16 @@ export interface YouTubeField extends BaseField {
   readonly type: "youtube";
 }
 export type SelectOption = string | { readonly value: string; readonly label?: Label };
+export interface SelectOptionsFrom {
+  readonly section: string;
+  readonly path: string;
+  readonly valueKey: string;
+  readonly labelKey: string;
+}
 export interface SelectField extends BaseField {
   readonly type: "select";
-  readonly options: ReadonlyArray<SelectOption>;
+  readonly options?: ReadonlyArray<SelectOption> | ((store: Record<string, any>, config?: any) => ReadonlyArray<SelectOption>);
+  readonly optionsFrom?: SelectOptionsFrom;
 }
 
 /** A stored photo. `uploadId` is set for photos uploaded through kitshn. */
@@ -96,6 +106,8 @@ export interface ImageField extends BaseField {
   readonly type: "image";
   /** "object" (default) stores `ImageValue`; "src" stores the URL string only. */
   readonly valueFormat?: "object" | "src";
+  /** Force per-locale alt text inputs even when the initial alt value is a string or empty. */
+  readonly localizedAlt?: boolean;
   readonly maxDim?: number;
   readonly quality?: number;
 }
@@ -103,6 +115,12 @@ export interface GalleryField extends BaseField {
   readonly type: "gallery";
   /** Show a caption input per photo. Default true. */
   readonly captions?: boolean;
+  /** Custom label for each photo's caption input. */
+  readonly captionLabel?: Label;
+  /** Force per-locale alt text inputs on every photo. */
+  readonly localizedAlt?: boolean;
+  /** Force per-locale caption inputs on every photo. */
+  readonly localizedCaption?: boolean;
   readonly maxDim?: number;
   readonly quality?: number;
 }
@@ -111,6 +129,8 @@ export interface ObjectField extends BaseField {
   readonly fields: ReadonlyArray<FieldSchema>;
   /** Start collapsed in the Studio. */
   readonly collapsed?: boolean;
+  /** At least one of these child keys/paths must be non-empty. */
+  readonly requireOneOf?: ReadonlyArray<string>;
 }
 /**
  * One value per locale. With `fields`, each locale holds an object of those fields (`<key>.en.title`); without a key
@@ -122,6 +142,10 @@ export interface BilingualField extends BaseField {
   readonly fields?: ReadonlyArray<FieldSchema>;
   readonly of?: Exclude<FieldSchema, ObjectField | BilingualField | ListField>;
   readonly locales?: ReadonlyArray<Locale>;
+  /** Only enforce `required` on these locales; other locales may remain blank. */
+  readonly requiredLocales?: ReadonlyArray<Locale>;
+  /** When true (or a list of locales), at least one locale must satisfy `required` instead of every locale. */
+  readonly requireOneOf?: boolean | ReadonlyArray<Locale>;
   /** "columns" places locales side by side on wide screens (default); "tabs" always shows one. */
   readonly layout?: "columns" | "tabs";
 }
@@ -139,10 +163,12 @@ export interface ListField extends BaseField {
   readonly itemImage?: string;
   /** The singular noun for buttons, such as "Tour". */
   readonly itemNoun?: Label;
-  /** A key kept unique on add and duplicate (default "slug" or "id" when present). */
+  /** A key kept unique on add, duplicate and validation (default "slug" or "id" when present for add/duplicate). */
   readonly uniqueKey?: string;
   /** Item key (such as `"category"`) used to render quick filter chips above the list. */
   readonly filterBy?: string;
+  /** At least one of these keys/paths must be non-empty on each object item. */
+  readonly requireOneOf?: ReadonlyArray<string>;
 }
 
 export type FieldSchema =
@@ -170,6 +196,8 @@ export interface SectionSchema {
   /** The page where this section appears, for "View on page" and Studio Live Preview. */
   readonly page?: string;
   readonly fields: ReadonlyArray<FieldSchema>;
+  /** At least one of these keys/paths must be non-empty in the section. */
+  readonly requireOneOf?: ReadonlyArray<string>;
 }
 
 export interface CollectionFieldSchema {
@@ -207,7 +235,16 @@ export declare function localesOf(
   field: { locales?: ReadonlyArray<Locale> },
   config?: { locales?: ReadonlyArray<Locale> } | null,
 ): ReadonlyArray<Locale>;
-export declare function defaultForField(field: FieldSchema, config?: { locales?: ReadonlyArray<Locale> }): unknown;
+export declare function resolveSelectOptions(
+  field: Pick<SelectField, "options" | "optionsFrom">,
+  storeData?: Record<string, any> | null,
+  config?: { locales?: ReadonlyArray<Locale>; defaults?: Record<string, any>; store?: Record<string, any> } | null,
+  locale?: Locale,
+): Array<{ value: string; label: string }>;
+export declare function defaultForField(
+  field: FieldSchema,
+  config?: { locales?: ReadonlyArray<Locale>; defaults?: Record<string, any>; store?: Record<string, any> },
+): unknown;
 export declare function defaultsForFields(
   fields: ReadonlyArray<FieldSchema>,
   config?: { locales?: ReadonlyArray<Locale> },
@@ -232,18 +269,19 @@ export declare function validateValue(
   field: FieldSchema,
   value: unknown,
   path?: string,
-  config?: { locales?: ReadonlyArray<Locale> },
+  config?: { locales?: ReadonlyArray<Locale>; defaults?: Record<string, any>; store?: Record<string, any> },
 ): ValueProblem[];
 export declare function validateFields(
   fields: ReadonlyArray<FieldSchema>,
   data: unknown,
   basePath?: string,
-  config?: { locales?: ReadonlyArray<Locale> },
+  config?: { locales?: ReadonlyArray<Locale>; defaults?: Record<string, any>; store?: Record<string, any> },
 ): ValueProblem[];
 export declare function validateSection(
   section: SectionSchema,
   data: unknown,
-  config?: { locales?: ReadonlyArray<Locale> },
+  config?: { locales?: ReadonlyArray<Locale>; defaults?: Record<string, any>; store?: Record<string, any> },
+  storeData?: Record<string, any>,
 ): ValueProblem[];
 export declare function fieldAtPath(
   config: { sections?: ReadonlyArray<SectionSchema>; locales?: ReadonlyArray<Locale> },

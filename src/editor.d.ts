@@ -27,7 +27,13 @@ export interface SessionStatus {
   savingKind: "live" | "draft" | null;
   /** A publish hit a stale revision; reload before publishing again. */
   conflict: boolean;
+  /** Last write failed with 401/403 (session expired). */
+  authExpired: boolean;
+  /** An unsaved local autosave snapshot from this session is available to restore. */
+  hasRestorableDraft: boolean;
   error: string | null;
+  /** Distinguishes draft save failures from live publish failures when `error` is set. */
+  errorKind: "live" | "draft" | null;
   /** Someone published while this tab holds a draft. */
   remoteChanged: boolean;
   lastSavedAt: number | null;
@@ -54,6 +60,14 @@ export interface CmsSession {
   readonly draftsError: string | null;
   /** Cached list of pending agent submissions in `cms_submissions`. */
   readonly submissions: ReadonlyArray<CmsSubmission>;
+  /** Pending local autosave snapshot available to restore, or null. */
+  readonly restorableDraft: { readonly savedAt: number; readonly current: Record<string, unknown> } | null;
+  /** Updates the active UI locale for status messages and translations. */
+  setLocale?(locale: string): void;
+  /** Restores the pending local autosave snapshot into the editor store. */
+  restoreAutosave(): boolean;
+  /** Discards any pending local autosave snapshot. */
+  discardAutosave(): void;
   /** Loads published content (and active draft, if any) with every section's revision (once). */
   ensureLoaded(): Promise<void>;
   /** Loads the latest published content (and active draft, if any) and drops unsaved edits. */
@@ -73,7 +87,11 @@ export interface CmsSession {
   discard(): void;
   hasOverride(sectionId: string): boolean;
   resetSection(sectionId: string): void;
-  uploadImage(file: File, field?: ImageField | GalleryField): Promise<UploadedImage>;
+  uploadImage(
+    file: File,
+    field?: ImageField | GalleryField,
+    opts?: { readonly onStage?: (stage: "preparing" | "uploading") => void },
+  ): Promise<UploadedImage>;
   /** Publishes directly to live `cms`. Resolves false on failure; `status` says why. */
   save(): Promise<boolean>;
   /** Saves current edits (or forks the active draft) into a brand new draft row in `cms_drafts`. */
@@ -82,17 +100,27 @@ export interface CmsSession {
     readonly title: string;
     readonly code?: CmsDraftCodeLink | null;
     readonly includeCurrentEdits?: boolean;
-  }): Promise<{ readonly ok: true; readonly draft: CmsDraftSaved } | { readonly ok: false; readonly error: string; readonly isConflict?: boolean }>;
+  }): Promise<
+    | { readonly ok: true; readonly draft: CmsDraftSaved }
+    | { readonly ok: false; readonly error: string; readonly isConflict?: boolean; readonly isAuthError?: boolean }
+  >;
   /** Updates the active draft in `cms_drafts` with `ifRevision` check (live site untouched). */
   updateCurrentDraft(opts?: {
     readonly title?: string;
     readonly code?: CmsDraftCodeLink | null;
-  }): Promise<{ readonly ok: true; readonly draft: CmsDraftSaved } | { readonly ok: false; readonly error: string; readonly isConflict?: boolean }>;
+  }): Promise<
+    | { readonly ok: true; readonly draft: CmsDraftSaved }
+    | { readonly ok: false; readonly error: string; readonly isConflict?: boolean; readonly isAuthError?: boolean }
+  >;
   /** Saves unsaved edits to the active draft and promotes it atomically to live `cms`. */
   publishCurrentDraft(opts?: {
     readonly force?: boolean;
     readonly keepDraft?: boolean;
-  }): Promise<PublishDraftResult | { readonly ok: false; readonly reason: "draft_save_failed"; readonly error: string }>;
+    readonly clearPromoted?: boolean;
+  }): Promise<
+    | PublishDraftResult
+    | { readonly ok: false; readonly reason: "draft_save_failed"; readonly error: string; readonly isAuthError?: boolean }
+  >;
   fieldContext(sectionId: string, ui: Map<string, any>, host: Element): FieldContext;
   /** Removes document event listeners and cancels pending preview frames. */
   destroy(): void;
@@ -100,7 +128,7 @@ export interface CmsSession {
 
 export interface StudioOpenOptions {
   /** Open one field: the target of a clicked image or gallery. */
-  readonly focus?: { readonly sectionId: string; readonly path: string };
+  readonly focus?: { readonly sectionId: string; readonly path: string; readonly kind?: string };
   readonly section?: string;
   readonly collection?: string;
   readonly drafts?: boolean;

@@ -553,11 +553,11 @@ test("applyCmsToDom supports data-cms-lines, data-cms-bg, data-cms-tel, data-cms
   assert.equal(telEl.hasAttribute("href"), false);
   assert.equal(mailEl.hasAttribute("href"), false);
 
-  // Non-empty unsafe values remain refused.
+  // Non-empty unsafe values remain refused (including mailto header injection).
   applyCmsToDom(
     {
       home: { bannerBg: "javascript:alert(1)", cover: { src: "javascript:alert(1)" } },
-      site: { phone: "no-digits", email: "not-an-email", instagram: "javascript:alert(1)" },
+      site: { phone: "no-digits", email: "a@b.co?body=injected", instagram: "javascript:alert(1)" },
     },
     {},
     doc,

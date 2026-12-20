@@ -123,12 +123,15 @@ export interface CmsSubmission {
   readonly rowId: string;
   readonly submissionId: string;
   readonly draftId: string;
+  readonly rawDraftId?: string;
   readonly title: string;
   readonly baseRevision: string | null;
   readonly schemaVersion: number;
   readonly note: string;
   readonly sections: Record<string, unknown>;
   readonly sectionIds: string[];
+  readonly malformed?: boolean;
+  readonly malformedReason?: "invalid_sections" | "invalid_draft_id" | "empty_sections" | null;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly revision: Revision | null;
@@ -140,6 +143,8 @@ export interface ApplySubmissionResult {
   readonly draftId: string;
   readonly appliedSections: string[];
   readonly draft: CmsDraftSaved;
+  readonly deleteFailed?: boolean;
+  readonly deleteError?: string;
 }
 
 export declare const DEFAULT_DRAFTS_COLLECTION: "cms_drafts";
@@ -167,7 +172,7 @@ export declare function deleteDraft(config: CmsConfig | undefined, draftId: stri
 export declare function publishDraft(
   config: CmsConfig | undefined,
   draftId: string,
-  opts?: { readonly force?: boolean; readonly keepDraft?: boolean },
+  opts?: { readonly force?: boolean; readonly keepDraft?: boolean; readonly clearPromoted?: boolean },
 ): Promise<PublishDraftResult>;
 export declare function listSubmissions(config?: CmsConfig): Promise<CmsSubmission[]>;
 export declare function applySubmission(

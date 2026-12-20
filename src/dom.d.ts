@@ -43,7 +43,13 @@ export declare function modalDialog(
     className?: string;
   },
 ): { dialog: HTMLDivElement; overlay: HTMLDivElement; close: () => void };
-export declare function toast(host: Element, message: string, kind?: "info" | "success" | "error", ms?: number): HTMLElement;
+export declare function toast(
+  host: Element,
+  message: string,
+  kind?: "info" | "success" | "error",
+  ms?: number,
+  action?: { readonly label: string; readonly onClick: () => void } | null,
+): HTMLElement;
 export declare function downloadJson(filename: string, data: unknown): void;
 export declare function pickFiles(opts?: { accept?: string; multiple?: boolean }): Promise<File[]>;
 export declare function autosize(textarea: HTMLTextAreaElement): HTMLTextAreaElement;

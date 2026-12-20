@@ -41,6 +41,7 @@ test("connectPreviewReceiver validates exact origin and window.parent, rewrites 
   doc.body.append(h1, img);
 
   const config = {
+    previewMode: true,
     defaults: { home: { en: { welcomeTitle: "Default" }, cover: { src: "/fallback.jpg", alt: "" } } },
     trustedPreviewOrigins: ["*", "http://evil.example", "http://127.0.0.1:4173", "https://prod.example.com"],
     drafts: { schemaVersion: 2 },
@@ -271,4 +272,103 @@ test("connectPreviewReceiver accepts own location.origin when embedded and suppo
   stop();
   assert.equal(doc.documentElement.hasAttribute("data-cms-editing"), false);
   assert.equal(h1.hasAttribute("tabindex"), false);
+});
+
+test("connectPreviewReceiver blocks cross-origin trustedPreviewOrigins when previewMode is not true", () => {
+  const { win, doc, parent, posted } = createFakeWindow({
+    referrer: "http://127.0.0.1:4173/admin/",
+    pathname: "/",
+  });
+  win.location.origin = "https://live.example.com";
+  const h1 = el(doc, "h1", { "data-cms-text": "home:en.welcomeTitle" }, "Live Original");
+  doc.body.append(h1);
+
+  const config = {
+    // previewMode intentionally omitted (live production site!)
+    defaults: { home: { en: { welcomeTitle: "Live Original" } } },
+    trustedPreviewOrigins: ["http://127.0.0.1:4173", "https://attacker-preview.example"],
+  };
+  const runtime = {
+    config,
+    store: config.defaults,
+    previewEmbedded: false,
+    apply(store, reason) {
+      runtime.store = store;
+      return applyCmsToDom(store, config, doc, reason);
+    },
+  };
+
+  const stop = connectPreviewReceiver(runtime, { window: win, document: doc });
+  // Must NOT post ready handshake to cross-origin referrer on a live site (only own origin is trusted).
+  assert.deepEqual(posted, [
+    { msg: { type: "kcms:preview-ready", path: "/", schemaVersion: 1 }, targetOrigin: "https://live.example.com" },
+  ]);
+
+  // Cross-origin kcms:preview-apply MUST be rejected even though listed in trustedPreviewOrigins!
+  win.dispatchMessage({
+    origin: "http://127.0.0.1:4173",
+    source: parent,
+    data: { type: "kcms:preview-apply", data: { home: { en: { welcomeTitle: "Cross-Origin Spoof" } } } },
+  });
+  assert.equal(h1.textContent, "Live Original");
+  assert.equal(runtime.previewEmbedded, false);
+
+  // Exact own origin (Studio Live Preview pane) still works cleanly.
+  win.dispatchMessage({
+    origin: "https://live.example.com",
+    source: parent,
+    data: { type: "kcms:preview-apply", data: { home: { en: { welcomeTitle: "Studio Live Edit" } } } },
+  });
+  assert.equal(h1.textContent, "Studio Live Edit");
+  stop();
+});
+
+test("connectPreviewReceiver ignores ownOrigin referrer on subpage navigation and remembers verified parent origin in sessionStorage", () => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  const mem = new Map();
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    writable: true,
+    value: {
+      getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k),
+    },
+  });
+
+  try {
+    // Page 1: initial load from production parent origin -> verifies and persists parent origin.
+    const page1 = createFakeWindow({ referrer: "https://prod.example.com/?draft=redesign", pathname: "/" });
+    page1.win.location.origin = "https://pr-99.pages.dev";
+    const config = {
+      previewMode: true,
+      defaults: { home: { en: { title: "Default" } } },
+      trustedPreviewOrigins: ["https://other.example.com", "https://prod.example.com"],
+    };
+    const rt1 = { config, store: config.defaults, previewEmbedded: false, apply: () => 0 };
+    const stop1 = connectPreviewReceiver(rt1, { window: page1.win, document: page1.doc });
+    assert.deepEqual(page1.posted, [
+      { msg: { type: "kcms:preview-ready", path: "/", schemaVersion: 1 }, targetOrigin: "https://prod.example.com" },
+    ]);
+    page1.win.dispatchMessage({
+      origin: "https://prod.example.com",
+      source: page1.parent,
+      data: { type: "kcms:preview-apply", data: { home: { en: { title: "Applied" } } } },
+    });
+    stop1();
+
+    // Page 2: user clicks an internal link inside the PR iframe -> document.referrer is now ownOrigin!
+    const page2 = createFakeWindow({ referrer: "https://pr-99.pages.dev/", pathname: "/gallery/" });
+    page2.win.location.origin = "https://pr-99.pages.dev";
+    const rt2 = { config, store: config.defaults, previewEmbedded: false, apply: () => 0 };
+    const stop2 = connectPreviewReceiver(rt2, { window: page2.win, document: page2.doc });
+    // Must post ready ONLY to the remembered production parent, NEVER to ownOrigin (https://pr-99.pages.dev)!
+    assert.deepEqual(page2.posted, [
+      { msg: { type: "kcms:preview-ready", path: "/gallery/", schemaVersion: 1 }, targetOrigin: "https://prod.example.com" },
+    ]);
+    stop2();
+  } finally {
+    if (prevStorage) Object.defineProperty(globalThis, "sessionStorage", prevStorage);
+    else delete globalThis.sessionStorage;
+  }
 });
