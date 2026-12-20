@@ -31,6 +31,10 @@ export interface FetchLiveCmsOptions {
 export interface FetchLiveCmsResult {
   readonly content: CmsStore;
   readonly manifest: CmsManifest;
+  /** Safe to embed as `config.builtManifest`: non-null only when every section loaded cleanly and no draft was overlaid. */
+  readonly builtManifest: CmsManifest | null;
+  /** True when every section named by `manifest` was present during the fetch. */
+  readonly complete: boolean;
   readonly manifestRevision: Revision | null;
   readonly draft: CmsDraftLoaded | null;
   readonly fetchedAt: string;

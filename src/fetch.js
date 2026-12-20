@@ -203,9 +203,15 @@ export async function fetchLiveCmsContent(options) {
 
   if (rewriteOrigin) content = rewriteUploadUrls(content, rewriteOrigin);
 
+  const complete = live.missing === 0;
+  const builtManifest =
+    complete && draftId === null && Object.keys(live.manifest.sections).length > 0 ? live.manifest : null;
+
   return {
     content,
     manifest: live.manifest,
+    builtManifest,
+    complete,
     manifestRevision: typeof manifestRow?.revision === "string" ? manifestRow.revision : null,
     draft,
     fetchedAt: new Date().toISOString(),

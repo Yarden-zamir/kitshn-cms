@@ -111,6 +111,8 @@ test("fetchLiveCmsContent fetches live sections, overlays draft (inline + sectio
     fetchImpl,
   });
   assert.equal(live.manifestRevision, "r00000000000000000000000000000003");
+  assert.equal(live.complete, true);
+  assert.deepEqual(live.builtManifest, live.manifest);
   assert.equal(live.draft, null);
   assert.equal(live.content.home.en.welcomeTitle, "Live Title");
   assert.equal(live.content.home.cover.src, "/_kitshn/uploads/live-photo");
@@ -144,6 +146,21 @@ test("fetchLiveCmsContent handles empty site, missing draft and invalid inputs",
   });
   assert.deepEqual(empty.content, { home: { title: "", copy: { he: "", ar: "" } } });
   assert.equal(empty.manifestRevision, null);
+  assert.equal(empty.complete, true);
+  assert.equal(empty.builtManifest, null);
+
+  // Missing section row during fetch must mark complete: false and builtManifest: null.
+  const partial = await fetchLiveCmsContent({
+    siteOrigin: "https://site.example.com",
+    fetchImpl: makeMockFetch({
+      cms: {
+        manifest: { id: "manifest", version: 1, revision: "r00000000000000000000000000000001", data: { version: 1, sections: { site: "sec-site-missing" } } },
+      },
+      cms_drafts: {},
+    }).fetchImpl,
+  });
+  assert.equal(partial.complete, false);
+  assert.equal(partial.builtManifest, null);
 
   await assert.rejects(
     fetchLiveCmsContent({ siteOrigin: "https://site.example.com", draftId: "missing", fetchImpl }),
