@@ -28,7 +28,7 @@ test("package.json: ESM, only the lazy HEIC decoder as a runtime dependency, req
   assert.equal(pkg.version, "1.0.0");
   assert.equal(pkg.type, "module");
   assert.deepEqual(Object.keys(pkg.dependencies), ["libheif-js"]);
-  for (const sub of [".", "./client", "./hydrate", "./editor", "./widgets", "./styles.css"]) assert.ok(pkg.exports[sub], sub);
+  for (const sub of [".", "./client", "./hydrate", "./drafts", "./fetch", "./editor", "./widgets", "./styles.css"]) assert.ok(pkg.exports[sub], sub);
   for (const [sub, target] of Object.entries(pkg.exports)) {
     const files = typeof target === "string" ? [target] : Object.values(target);
     for (const f of files) assert.ok(existsSync(join(root, f)), `${sub} → ${f}`);

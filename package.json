@@ -51,6 +51,14 @@
       "types": "./src/inbox.d.ts",
       "import": "./src/inbox.js"
     },
+    "./drafts": {
+      "types": "./src/drafts.d.ts",
+      "import": "./src/drafts.js"
+    },
+    "./fetch": {
+      "types": "./src/fetch.d.ts",
+      "import": "./src/fetch.js"
+    },
     "./styles.css": "./src/styles.css",
     "./package.json": "./package.json"
   },
@@ -58,6 +66,7 @@
     "src",
     "README.md",
     "ARCHITECTURE.md",
+    "SKILL.md",
     "LICENSE"
   ],
   "engines": {

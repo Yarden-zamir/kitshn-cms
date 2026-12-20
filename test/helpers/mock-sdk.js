@@ -27,6 +27,8 @@ function mergePatch(target, patch) {
 export function createMockSdk(options = {}) {
   const kv = new Map();
   const rows = new Map();
+  const uploads = new Map();
+  let uploadSeq = 0;
   const calls = [];
   const subscribers = new Map();
   const rowSubscribers = new Map();
@@ -43,6 +45,7 @@ export function createMockSdk(options = {}) {
     calls,
     kvStore: kv,
     rows,
+    uploadsStore: uploads,
     receipts,
     setMe(next) {
       me = next;
@@ -196,10 +199,21 @@ export function createMockSdk(options = {}) {
     },
     async upload(file, opts) {
       calls.push(["upload", opts?.filename ?? file.name]);
-      return { id: "up1", url: "/_kitshn/uploads/up1", filename: opts?.filename ?? file.name, contentType: file.type, sizeBytes: file.size };
+      uploadSeq++;
+      const id = `up${uploadSeq}`;
+      const record = { id, url: `/_kitshn/uploads/${id}`, filename: opts?.filename ?? file.name, contentType: file.type, sizeBytes: file.size };
+      uploads.set(id, record);
+      return { ...record };
+    },
+    uploads: {
+      async list() {
+        calls.push(["uploads.list"]);
+        return { uploads: [...uploads.values()].map((u) => ({ ...u })) };
+      },
     },
     async deleteUpload(id) {
       calls.push(["deleteUpload", id]);
+      uploads.delete(id);
     },
   };
   return sdk;

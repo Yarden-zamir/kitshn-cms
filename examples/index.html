@@ -74,7 +74,7 @@
       import { hydrateCms } from "/src/hydrate.js";
       import { initCmsEditor } from "/src/editor.js";
       import { initLightbox, initSlideshow, initYouTubeFacades } from "/src/widgets.js";
-      import { collections, defaults, sections } from "/examples/cms-config.js";
+      import { collections, defaults, drafts, sections, storage } from "/examples/cms-config.js";
 
       const locale = document.documentElement.lang;
       for (const block of document.querySelectorAll("[data-lang-block]")) block.hidden = block.dataset.langBlock !== locale;
@@ -114,6 +114,9 @@
         defaults,
         sections,
         collections,
+        storage,
+        drafts,
+        authoritative: new URLSearchParams(location.search).has("authoritative"),
         live: true,
         onHydrate(store) {
           // Re-render only what changed, so typing elsewhere keeps the slideshow position.

@@ -75,6 +75,11 @@ const UI_ICONS = {
   image: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9.5a1 1 0 100-.01",
   search: "M10.5 4a6.5 6.5 0 104.2 11.5L20 20.8",
   check: "M5 12.5l4.5 4.5L19 7",
+  draft: "M6 4h8l4 4v12H6zM14 4v4h4M9 12h6M9 16h4",
+  eye: "M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6zM12 15a3 3 0 100-6 3 3 0 000 6z",
+  link: "M10 14a4 4 0 005.6.3l2.4-2.4a4 4 0 00-5.6-5.6L11 7.7M14 10a4 4 0 00-5.6-.3L6 12.1a4 4 0 005.6 5.6L13 16.3",
+  send: "M20 4L11 13M20 4l-6 16-3-7-7-3z",
+  branch: "M7 5a2 2 0 100 4 2 2 0 000-4zM7 15a2 2 0 100 4 2 2 0 000-4zM17 7a2 2 0 100 4 2 2 0 000-4zM7 9v6M17 11a4 4 0 01-4 4H7",
 };
 
 /** An editor icon by name. */
@@ -117,6 +122,40 @@ export function confirmDialog(host, { title, message, choices, cancelLabel }) {
     document.addEventListener("keydown", onKey, true);
     (buttons[buttons.length - 1] ?? dialog).focus();
   });
+}
+
+/** A custom modal dialog inside host. Returns `{ dialog, close }`. */
+export function modalDialog(host, { title, body, actions, onClose, className }) {
+  const opener = document.activeElement;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    overlay.remove();
+    document.removeEventListener("keydown", onKey, true);
+    if (opener && typeof opener.focus === "function") opener.focus();
+    if (typeof onClose === "function") onClose();
+  };
+  const onKey = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    }
+  };
+  const dialog = h(
+    "div",
+    { class: ["kcms-dialog", className], role: "dialog", attrs: { "aria-modal": "true", "aria-label": title ?? "" }, tabindex: "-1" },
+    title && h("h2", { class: "kcms-dialog-title", text: title }),
+    body,
+    actions && h("div", { class: "kcms-dialog-actions" }, actions),
+  );
+  const overlay = h("div", { class: "kcms-dialog-overlay", onClick: (e) => e.target === overlay && close() }, dialog);
+  host.append(overlay);
+  document.addEventListener("keydown", onKey, true);
+  const firstFocusable = dialog.querySelector("input, textarea, select, button");
+  (firstFocusable ?? dialog).focus();
+  return { dialog, overlay, close };
 }
 
 /** A transient message in the corner of host. */

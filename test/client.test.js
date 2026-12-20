@@ -13,6 +13,7 @@ import {
   kvGet,
   kvSet,
   listCollectionRows,
+  listUploads,
   loadKitshnSdk,
   patchCollectionRow,
   prepareImage,
@@ -164,4 +165,12 @@ test("image helpers: fitWithin never enlarges; Node uploads the original file", 
     sizeBytes: 10,
     contentType: "image/png",
   });
+  const listed = await listUploads();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, "up1");
+  assert.equal(listed[0].src, "/_kitshn/uploads/up1");
+
+  // Without SDK, listUploads returns [] cleanly.
+  setKitshnSdk(null);
+  assert.deepEqual(await listUploads(), []);
 });

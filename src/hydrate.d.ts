@@ -1,4 +1,5 @@
 import type { KvEntry, Revision } from "./client.js";
+import type { CmsDraftLoaded, DraftsConfig } from "./drafts.js";
 import type { CollectionSchema, Locale, SectionSchema } from "./schema.js";
 
 /** Section id → section data. */
@@ -85,6 +86,16 @@ export interface CmsConfig {
   readonly adminPath?: string;
   /** Options for photo uploads. */
   readonly images?: { readonly maxDim?: number; readonly quality?: number };
+  /** Versioned public drafts & agent submissions configuration. Pass `false` to disable. */
+  readonly drafts?: DraftsConfig | false;
+  /** When true, SiteDO `cms` is the sole source of truth, not an overlay over Git defaults; disables destructive "Reset section to default". */
+  readonly authoritative?: boolean;
+  /** Explicit `https://...` or local `http://127.0.0.1:...` / `http://localhost:...` origins allowed to drive this page as a preview iframe via `postMessage`. Never `"*"`. */
+  readonly trustedPreviewOrigins?: ReadonlyArray<string>;
+  /** When true on an isolated PR preview host, skips editing the preview card's empty SiteDO and shows a non-intrusive standalone banner linking to `productionAdminUrl`. */
+  readonly previewMode?: boolean;
+  /** Production Content Studio URL shown in the standalone banner when `previewMode` is true. */
+  readonly productionAdminUrl?: string;
   readonly [extra: string]: unknown;
 }
 
@@ -150,14 +161,24 @@ export interface HydrateRuntime {
   readonly config: CmsConfig;
   result: CmsLoadResult;
   store: CmsStore;
+  /** Active draft id from `?draft=<id>`, or null when viewing the live site. */
+  draftId: string | null;
+  /** Loaded draft data when `?draft=<id>` is active and found, else null. */
+  draft: CmsDraftLoaded | null;
+  /** Revision of the active draft metadata row, or null. */
+  draftRevision: Revision | null;
+  /** True when `?draft=<id>` was requested in the URL but no matching draft existed. */
+  draftNotFound: boolean;
+  /** True once a trusted parent editor has driven this page over `postMessage`. */
+  previewEmbedded: boolean;
   /** True while the editor holds a draft; live updates then only set `stale`. */
   editing: boolean;
   stale: boolean;
   /** Patches the page from another store (editor preview). */
   apply(store: CmsStore, reason?: HydrateReason): number;
-  /** Reloads published content and patches the page. */
+  /** Reloads published content (and active draft, if any) and patches the page. */
   refresh(): Promise<CmsLoadResult>;
-  /** Stops following live updates. */
+  /** Stops following live updates and disconnects any preview receiver. */
   stop(): void;
   /** Follows published edits for this visitor, whoever they are (idempotent). See `CmsConfig.live`. */
   startLive(): void;
@@ -236,6 +257,10 @@ export declare function applyCmsToDom(
   reason?: HydrateReason,
   only?: ReadonlyArray<string> | null,
 ): number;
+export declare function connectPreviewReceiver(
+  runtime: Pick<HydrateRuntime, "config" | "apply" | "store"> & { previewEmbedded?: boolean },
+  opts?: { readonly window?: Window; readonly document?: Document },
+): () => void;
 export declare function hydrateCms(config?: CmsConfig): Promise<HydrateRuntime>;
 
 export type { KvEntry };

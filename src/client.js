@@ -586,6 +586,61 @@ export async function deleteUpload(id) {
   }
 }
 
+function normalizeUpload(u) {
+  if (!u || typeof u !== "object" || typeof u.id !== "string" || !u.id) return null;
+  return {
+    id: u.id,
+    src: typeof u.src === "string" ? u.src : typeof u.url === "string" ? u.url : `/_kitshn/uploads/${u.id}`,
+    width: typeof u.width === "number" ? u.width : null,
+    height: typeof u.height === "number" ? u.height : null,
+    alt: typeof u.alt === "string" ? u.alt : "",
+    filename: typeof u.filename === "string" ? u.filename : u.id,
+    sizeBytes: typeof u.sizeBytes === "number" ? u.sizeBytes : null,
+    contentType: typeof u.contentType === "string" ? u.contentType : null,
+  };
+}
+
+function extractUploads(body) {
+  const list = Array.isArray(body)
+    ? body
+    : body && typeof body === "object"
+      ? Array.isArray(body.uploads)
+        ? body.uploads
+        : Array.isArray(body.items)
+          ? body.items
+          : Array.isArray(body.rows)
+            ? body.rows
+            : []
+      : [];
+  return list.map(normalizeUpload).filter(Boolean);
+}
+
+/**
+ * Lists uploaded files on this site (`sdk.uploads.list()`, `sdk.listUploads()`, or `GET /_kitshn/uploads`).
+ * Returns an empty array when no backend answers or upload listing is unavailable.
+ */
+export async function listUploads() {
+  const sdk = await loadKitshnSdk();
+  if (!sdk) return [];
+  try {
+    if (sdk.uploads && typeof sdk.uploads.list === "function") return extractUploads(await sdk.uploads.list());
+    if (typeof sdk.listUploads === "function") return extractUploads(await sdk.listUploads());
+  } catch (error) {
+    if (error && (error.status === 404 || error.status === 405)) return [];
+    throw tagError(error);
+  }
+  if (typeof fetch !== "function" || typeof location === "undefined") return [];
+  try {
+    const res = await fetch("/_kitshn/uploads", { method: "GET", credentials: "same-origin", cache: "no-store" });
+    if (!res.ok) return [];
+    const ct = res.headers?.get?.("content-type") ?? "";
+    if (!ct.includes("json")) return [];
+    return extractUploads(await res.json());
+  } catch {
+    return [];
+  }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Collections
 

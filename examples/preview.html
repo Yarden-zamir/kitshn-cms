@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Redesign Preview — Demo Woodshop</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <style>
+      body {
+        margin: 0;
+        font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        color: #f4f1ea;
+        background: #171a18;
+      }
+      .preview-band {
+        padding: 10px 20px;
+        background: #c8794a;
+        color: #171a18;
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+      }
+      main {
+        max-width: 920px;
+        margin: 0 auto;
+        padding: 28px 20px 80px;
+      }
+      h1 {
+        font-size: clamp(28px, 4.5vw, 44px);
+        line-height: 1.12;
+        margin: 0 0 14px;
+        color: #fff;
+      }
+      .intro p {
+        margin: 0 0 10px;
+        color: #d6d0c5;
+        font-size: 18px;
+      }
+      .banner {
+        display: inline-block;
+        margin: 18px 0 24px;
+        padding: 8px 14px;
+        border-radius: 99px;
+        background: #2f6f5e;
+        color: #fff;
+        font-weight: 600;
+      }
+      .hero-strip {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        gap: 12px;
+        margin: 20px 0 28px;
+      }
+      .hero-strip img,
+      .grid img {
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        object-fit: cover;
+        border-radius: 12px;
+        display: block;
+        background: #272c29;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+        gap: 12px;
+      }
+      .grid figure {
+        margin: 0;
+      }
+      .grid figcaption {
+        margin-top: 4px;
+        font-size: 13px;
+        color: #b4aea3;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="preview-band">Redesign PR Preview Host</div>
+    <main>
+      <section lang="en">
+        <h1 data-cms-text="home:en.welcomeTitle">Handmade wood, built to last</h1>
+        <div class="intro" data-cms-paragraphs="home:en.intro">
+          <p>Every piece starts with one tree and one idea.</p>
+        </div>
+      </section>
+      <p class="banner" data-cms-show="site:showBanner" data-cms-text="site:banner">Open studio every Friday</p>
+      <div class="hero-strip" id="hero-strip"></div>
+      <h2 data-cms-text="galleries:items[slug=wooden-bathtubs].en.title">Wooden bathtubs</h2>
+      <div class="grid" data-cms-gallery="galleries:items[slug=wooden-bathtubs].photos">
+        <figure><a href="/examples/img/photo3.svg"><img src="/examples/img/photo3.svg" alt="Bathtub" /></a><figcaption></figcaption></figure>
+      </div>
+    </main>
+
+    <script type="module">
+      import { hydrateCms } from "/src/hydrate.js";
+      import { initCmsEditor } from "/src/editor.js";
+      import { defaults, sections } from "/examples/cms-config.js";
+
+      const mainPort = "__MAIN_PORT__";
+      function renderHero(store) {
+        const strip = document.querySelector("#hero-strip");
+        const photos = Array.isArray(store?.home?.hero) ? store.home.hero : [];
+        strip.replaceChildren(
+          ...photos.map((p) => {
+            const img = document.createElement("img");
+            img.src = p.src;
+            img.alt = p.alt ?? "";
+            return img;
+          }),
+        );
+      }
+
+      const config = {
+        siteName: "Demo Woodshop",
+        locale: "en",
+        defaults,
+        sections,
+        previewMode: true,
+        trustedPreviewOrigins: [`http://127.0.0.1:${mainPort}`, `http://localhost:${mainPort}`],
+        productionAdminUrl: `http://127.0.0.1:${mainPort}/examples/admin/`,
+        onHydrate(store) {
+          renderHero(store);
+        },
+      };
+
+      renderHero(defaults);
+      await hydrateCms(config);
+      await initCmsEditor(config);
+    </script>
+  </body>
+</html>

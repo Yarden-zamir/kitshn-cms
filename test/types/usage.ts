@@ -7,16 +7,37 @@ import {
   isImageFile,
   kvGet,
   kvSet,
+  listUploads,
   submitCollectionRow,
   uploadImage,
   type CollectionRow,
   type KitshnSdk,
   type SubmitResult,
 } from "kitshn-cms/client";
+import {
+  applySubmission,
+  collectReferencedUploadIds,
+  deleteDraft,
+  dismissSubmission,
+  draftUrl,
+  getActiveDraftId,
+  listDrafts,
+  listSubmissions,
+  loadDraft,
+  publishDraft,
+  rewriteUploadUrls,
+  sanitizePreviewUrl,
+  saveDraft,
+  slugifyDraftId,
+  type CmsDraftRecord,
+  type DraftsConfig,
+} from "kitshn-cms/drafts";
+import { createEmptyStore, fetchLiveCmsContent } from "kitshn-cms/fetch";
 import { initCmsEditor, mountCmsStudio, type EditorConfig } from "kitshn-cms/editor";
 import {
   applyCmsToDom,
   clearCmsCache,
+  connectPreviewReceiver,
   hydrateCms,
   loadCmsStore,
   readCmsCache,
@@ -72,6 +93,11 @@ const config: EditorConfig = {
   collections: [{ name: "inquiries", label: "Inquiries", emailField: "email", fields: [{ key: "message", format: "multiline" }] }],
   live: true,
   storage: { kind: "collection", collection: "cms" },
+  authoritative: true,
+  drafts: { collection: "cms_drafts", submissionsCollection: "cms_submissions", param: "draft", schemaVersion: 1 },
+  trustedPreviewOrigins: ["https://site.example.com"],
+  previewMode: false,
+  productionAdminUrl: "https://site.example.com/admin/",
   onHydrate(store, ctx) {
     const href: string | null = sanitizeUrl(store.site?.instagram, { allowMailTel: true });
     void href;
@@ -143,6 +169,33 @@ async function main(): Promise<void> {
   initYouTubeFacades(document).refresh();
   const row: CollectionRow = { id: "x", data: {}, version: 1, createdAt: 0, updatedAt: 0 };
   void row;
+  const uploads = await listUploads();
+  void uploads;
+  const draftCfg: DraftsConfig = { collection: "cms_drafts" };
+  void draftCfg;
+  const slug: string = slugifyDraftId("Spring Launch");
+  const active: string | null = getActiveDraftId("?draft=spring-launch");
+  const url: string = draftUrl(slug, "https://site.example.com/");
+  const safePrev: string | null = sanitizePreviewUrl("https://pr-1.example.com/");
+  const rewritten = rewriteUploadUrls({ img: "/_kitshn/uploads/u1" }, "https://site.example.com");
+  const refs: Set<string> = collectReferencedUploadIds([rewritten]);
+  const drafts = await listDrafts(asCms);
+  const loadedDraft = await loadDraft(asCms, slug);
+  const savedDraft = await saveDraft(asCms, { id: slug, title: "Spring Launch", sections: { home: {} } });
+  const pubRes = await publishDraft(asCms, slug, { force: false });
+  if (!pubRes.ok && pubRes.reason === "base_changed") void pubRes.currentRevision;
+  await deleteDraft(asCms, slug);
+  const subs = await listSubmissions(asCms);
+  if (subs[0]) {
+    await applySubmission(asCms, subs[0].rowId);
+    await dismissSubmission(asCms, subs[0].rowId);
+  }
+  const emptyStore = createEmptyStore(sections);
+  const fetched = await fetchLiveCmsContent({ siteOrigin: "https://site.example.com", draftId: active, rewriteUploadsOrigin: "https://site.example.com" });
+  const stopPreview = connectPreviewReceiver(runtime);
+  stopPreview();
+  const sampleDraft: CmsDraftRecord = { id: slug, title: "Spring", baseRevision: null, schemaVersion: 1, updatedAt: "" };
+  void [url, safePrev, refs, drafts, loadedDraft, savedDraft, emptyStore, fetched, sampleDraft];
   const sdk: KitshnSdk | null = await all.loadKitshnSdk();
   void sdk;
 }

@@ -1,56 +1,59 @@
-// A browser stand-in for `/_kitshn/sdk.js`, for the local demo only. KV and rows live in localStorage; uploads go
-// to the demo server's memory and come back as `/_kitshn/uploads/<id>`. Add `?anon` to be an anonymous visitor.
+// A browser stand-in for `/_kitshn/sdk.js`, for the local demo only. Collections, KV and uploads live in the demo
+// server's memory (`examples/serve.mjs`) so anonymous windows, external POSTs (`cms_submissions`) and `kitshn-cms/fetch`
+// all share real HTTP state. Add `?anon` to be an anonymous visitor.
 
-const store = (name, fallback) => {
-  try {
-    return JSON.parse(localStorage.getItem(`mock-kitshn:${name}`)) ?? fallback;
-  } catch {
-    return fallback;
-  }
-};
-const save = (name, value) => localStorage.setItem(`mock-kitshn:${name}`, JSON.stringify(value));
-const rev = () => `r${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
+const BASE = "/_kitshn/";
+const enc = encodeURIComponent;
 const anon = new URLSearchParams(location.search).has("anon");
 
 export class KitshnError extends Error {
-  constructor(status, message) {
-    super(message);
+  constructor(status, body) {
+    const err = body && typeof body === "object" ? body.error : null;
+    super((err && err.message) || (typeof body === "string" && body) || `HTTP ${status}`);
     this.status = status;
-    this.code = status === 409 ? "conflict" : "http";
-    this.body = { error: { message } };
+    this.code = (err && err.code) || (status === 409 ? "conflict" : "http");
+    this.body = body;
   }
 }
 
-const listeners = new Map();
-const check = (cur, o) => {
-  if (o?.ifRevision !== undefined && o.ifRevision !== cur?.revision) throw new KitshnError(409, "Stale revision");
-  if (o?.ifVersion !== undefined && o.ifVersion !== (cur?.version ?? 0)) throw new KitshnError(409, "Stale version");
-};
-const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
-
-function seedRows() {
-  if (store("rows:inquiries", null)) return;
-  const now = Date.now();
-  save("rows:inquiries", [
-    { id: "q1", data: { name: "Dana Levi", email: "dana@example.com", phone: "052-123-4567", message: "Hi! Do you build custom wooden bathtubs?\nWe need one for a small bathroom.", status: "new" }, version: 1, revision: rev(), createdAt: now - 3600e3, updatedAt: now - 3600e3 },
-    { id: "q2", data: { name: "יוסי כהן", phone: "054-765-4321", message: "שלום, אשמח לשמוע על סיור רמדאן.", status: "replied" }, version: 1, revision: rev(), createdAt: now - 86400e3, updatedAt: now - 86400e3 },
-  ]);
-  save("rows:orders", [
-    { id: "o1", data: { name: "Ruth", email: "ruth@example.com", itemsJson: '[{"name":"Olive bowl","qty":2,"priceIls":180},{"name":"Spoon set","qty":1,"priceIls":95}]' }, version: 1, revision: rev(), createdAt: now - 7200e3, updatedAt: now - 7200e3 },
-  ]);
+function conditionHeader(o) {
+  if (!o) return undefined;
+  if (typeof o.ifRevision === "string" && o.ifRevision) return `"${o.ifRevision}"`;
+  if (typeof o.ifVersion === "number") return `"v${o.ifVersion}"`;
+  return undefined;
 }
-seedRows();
+
+async function call(method, path, body, opts = {}) {
+  const headers = { ...(opts.headers ?? {}) };
+  if (method !== "GET") headers["x-kitshn-requested"] = "1";
+  const match = conditionHeader(opts);
+  if (match) headers["if-match"] = match;
+  const init = { method, headers, credentials: "same-origin", cache: "no-store" };
+  if (body !== undefined) {
+    if (!opts.raw) headers["content-type"] = "application/json";
+    init.body = opts.raw ? body : JSON.stringify(body);
+  }
+  const res = await fetch(BASE + path, init);
+  if (res.status === 204) return null;
+  const isJson = (res.headers.get("content-type") || "").includes("json");
+  const data = isJson ? await res.json() : await res.text();
+  if (!res.ok) throw new KitshnError(res.status, data);
+  return data;
+}
+
+const listeners = new Map();
 
 const kitshn = {
   KitshnError,
   async me() {
-    await delay(40);
     return anon
       ? { signedIn: false, canView: true, canUse: false, canControl: false, name: null, principalId: null, level: "view" }
       : { signedIn: true, canView: true, canUse: true, canControl: true, name: "Demo Owner", principalId: "p-demo", level: "control" };
   },
   login() {
-    location.search = "";
+    const url = new URL(location.href);
+    url.searchParams.delete("anon");
+    location.href = url.href;
   },
   // kitshn's logout ignores returnTo; the demo uses it to land where a signed-out owner would.
   logout(returnTo) {
@@ -59,28 +62,15 @@ const kitshn = {
     location.href = url.href;
   },
   kv(key) {
+    const path = "kv/" + enc(key);
     return {
-      async get() {
-        await delay();
-        return store(`kv:${key}`, { value: null, version: 0, updatedAt: null, updatedBy: null });
-      },
+      get: () => call("GET", path),
       async set(value, o) {
-        await delay();
-        const cur = store(`kv:${key}`, null);
-        check(cur, o);
-        const entry = { value, version: (cur?.version ?? 0) + 1, revision: rev(), updatedAt: Date.now(), updatedBy: "p-demo" };
-        save(`kv:${key}`, entry);
+        const entry = await call("PUT", path, value, o);
         for (const cb of listeners.get(key) ?? []) cb({ type: "kv", key, scope: "shared", ...entry });
         return entry;
       },
-      async delete(o) {
-        await delay();
-        const cur = store(`kv:${key}`, null);
-        if (!cur) throw new KitshnError(404, "Missing");
-        check(cur, o);
-        localStorage.removeItem(`mock-kitshn:kv:${key}`);
-        return null;
-      },
+      delete: (o) => call("DELETE", path, undefined, o),
       subscribe(cb) {
         const set = listeners.get(key) ?? new Set();
         set.add(cb);
@@ -90,44 +80,33 @@ const kitshn = {
     };
   },
   collection(name) {
-    const rows = () => store(`rows:${name}`, []);
+    const path = "data/" + enc(name);
+    const row = (id) => `${path}/${enc(id)}`;
     return {
-      async list() {
-        await delay();
-        return { rows: rows().sort((a, b) => b.createdAt - a.createdAt), cursor: null };
-      },
-      async add(data) {
-        await delay();
-        const row = { id: `r${Date.now()}`, data, version: 1, revision: rev(), createdAt: Date.now(), updatedAt: Date.now() };
-        save(`rows:${name}`, [...rows(), row]);
-        return row;
-      },
-      async patch(id, patch, o) {
-        await delay();
-        const row = rows().find((r) => r.id === id);
-        check(row, o);
-        const next = { ...row, data: { ...row.data, ...patch }, version: row.version + 1, revision: rev(), updatedAt: Date.now() };
-        save(`rows:${name}`, rows().map((r) => (r.id === id ? next : r)));
-        return next;
-      },
-      async delete(id, o) {
-        await delay();
-        check(rows().find((r) => r.id === id), o);
-        save(`rows:${name}`, rows().filter((r) => r.id !== id));
-        return null;
-      },
+      list: () => call("GET", path),
+      get: (id) => call("GET", row(id)),
+      add: (data, opts) => call("POST", path + (opts?.id ? `?id=${enc(opts.id)}` : ""), data, opts),
+      patch: (id, patch, o) => call("PATCH", row(id), patch, o),
+      delete: (id, o) => call("DELETE", row(id), undefined, o),
       subscribe() {
         return () => {};
       },
     };
   },
-  async upload(file, opts) {
-    const res = await fetch("/_mock/upload", { method: "POST", headers: { "content-type": file.type || "application/octet-stream" }, body: file });
-    if (!res.ok) throw new KitshnError(res.status, "Upload failed");
-    const { id, url } = await res.json();
-    return { id, url, filename: opts?.filename ?? file.name, contentType: file.type, sizeBytes: file.size };
+  uploads: {
+    list: () => call("GET", "uploads"),
   },
-  async deleteUpload() {},
+  async upload(file, opts) {
+    const filename = (opts && opts.filename) || file.name || "photo";
+    return call("POST", "uploads", file, {
+      raw: true,
+      headers: {
+        "content-type": file.type || "application/octet-stream",
+        "x-kitshn-filename": enc(filename),
+      },
+    });
+  },
+  deleteUpload: (id) => call("DELETE", "uploads/" + enc(id)),
 };
 
 export default kitshn;

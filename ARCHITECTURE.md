@@ -1,72 +1,89 @@
-# kitshn-cms — Shared Core System & Full-Featured Content Editor for kitshn Active Sites
+# kitshn-cms Architecture
 
-A lightweight, schema-driven CMS core and interactive site runtime designed for static sites (Astro, Vite, plain HTML) deployed as **kitshn v3 Active Sites** (`place-edge` Cloudflare R2 + `SiteDO` SQLite).
+`kitshn-cms` makes a kitshn v3 Active Site (`SiteDO` SQLite + R2 uploads) the single authoritative source of truth for site content and photos, while keeping static HTML fast and PR redesign previews isolated.
 
-## Goals
+## Design principles
 
-- **One lazily loaded runtime dependency**: `libheif-js` converts HEIC photos in browsers that cannot decode them. `client.js` imports it dynamically, so visitors and other uploads never load it. Everything else is pure modern ESM JavaScript (`.js`) with complete hand-authored TypeScript declarations (`.d.ts`) so consumer repos can install directly via `"kitshn-cms": "github:Yarden-zamir/kitshn-cms#<sha>"` and run `npm ci && npm run build` with zero post-install build step.
-- **Same core system across every site**:
-  1. `kitshn-cms/client` — Runtime bridge to `/_kitshn/sdk.js` (`getMe`, `login`, `logout`, KV `get/set/delete` with `ifRevision` optimistic concurrency, R2 `uploadImage` with client-side resize/WebP compression and HEIC conversion, `collection` get/add/list/patch/delete with 429 rate-limit handling, recoverable public submissions through `prepareAdd`/`submit`/`addStatus`, and graceful offline/preview fallback).
-  2. `kitshn-cms/widgets` — Shared zero-dependency interactive UI primitives:
-     - `initSlideshow(root)` — Crossfade hero slideshow with arrows, dots, swipe, pause-on-hover, keyboard, `prefers-reduced-motion`.
-     - `initLightbox(options)` — Full-screen accessible photo lightbox with keyboard nav (`←`/`→`/`Esc`), touch swipe, zoom toggle (great for scanned letters & craftsmanship details), image counter, captions, and dynamic re-binding after live CMS edits.
-     - `initYouTubeFacades(root)` — Lazy YouTube thumbnail cards that hydrate `youtube-nocookie.com` iframes only on click.
-  3. `kitshn-cms/hydrate` — Live Content Hydrator (`hydrateCms(config)`):
-     - Loads published overrides from a `control`-only `cms` collection or from KV (`config.storage`): one manifest that maps each section to an immutable entry, each well below kitshn's 256 KiB value limit.
-     - Merges overrides over the site's static baseline data (`deepMerge`: objects merge, arrays replace) and patches the live DOM cleanly via declarative attributes (`data-cms-text`, `data-cms-paragraphs`, `data-cms-image`, `data-cms-href`, `data-cms-gallery`, `data-cms-show`, `data-cms-list` with `data-cms-renderer`) plus optional callbacks (`onHydrate`, `renderGallery`, `renderers`) for complex structures (e.g., Shop products, Home cards, Tour lists, FAQs).
-     - Sets URLs only after `sanitizeUrl` accepts them, so stored content cannot inject `javascript:` or `data:` links and images.
-     - Subscribes to `/_kitshn/live` only for editors with `control` when `live: true`, so public visitors open no socket and share no presence.
-  4. `kitshn-cms/editor` — Full-Featured Content Editor, Inline Page Editor, Footer Login Trigger & Owner Inbox (`initCmsEditor(config)`):
-     - **Discreet Footer Auth Slot**: Mounts a subtle `"Owner Login"` / `"כניסת מנהל"` button inside `[data-cms-auth-slot]` (at the bottom of each site's footer). Never clutters the public visual design.
-     - **Auth Gate**: Calls `kitshn.me()`. When anonymous or lacking `control`, clicking the footer button triggers `kitshn.login()` (`/_kitshn/login`). When signed in with `control` (`me.canControl`), replaces the footer link with a subtle `"Edit Site"` / `"עריכת אתר"` trigger AND shows a compact floating bottom-corner Owner Bar (`Edit This Page`, `Content Studio`, `Inbox`, `Sign Out`).
-     - **Inline On-Page Edit Mode**: Toggling `"Edit This Page"` highlights editable elements on the current page (`[data-cms-text]`, `[data-cms-paragraphs]`, `[data-cms-gallery]`, `[data-cms-image]`). Clicking any highlighted text opens a clean inline popover/editor right over the page; clicking a gallery opens the quick photo manager (upload/reorder/caption/delete); changes preview live on the page immediately and save atomically with `"Save & Publish"` or revert with `"Discard"`.
-     - **Full-Featured Schema-Driven Content Studio**: Opens as a clean full-screen overlay modal (from the bottom toolbar on ANY page) OR mounts full-page at `/admin/`!
-       - Renders a sidebar of all site **Sections** declared in `config.sections` PLUS **Collections / Inbox** tabs (`inquiries`, `orders`, etc.) declared in `config.collections`.
-       - Supports rich field schemas:
-         - `text`, `textarea`, `paragraphs` (multi-paragraph list with add/up/down/delete), `number`, `boolean`, `url`, `select`
-         - `image` (preview + replace via `kitshn.upload` with client-side WebP compression + alt text)
-         - `gallery` (visual thumbnail grid, drag/button reorder, multi-file upload via `kitshn.upload`, edit caption/alt, set cover, delete photo)
-         - `bilingual` (EN + HE side-by-side or tabbed fields for multilingual sites)
-         - `collection-items` / `array` (manage dynamic lists of items like Galleries, Tours, Products, FAQs, Videos, Home Cards, Press articles — with search, add new item, duplicate, reorder, delete!)
-       - **Pro Studio Features**:
-         - Full English (`en`) and Hebrew (`he`, RTL) editor UI localization!
-         - CSS custom property theming (`--cms-accent`, `--cms-accent-2`, `--cms-surface`) so each site keeps its own brand warmth in the editor.
-         - Undo / Redo stack per editing session + unsaved-changes confirmation guard.
-         - Optimistic concurrency (`ifRevision`) on the manifest swap with clear conflict recovery prompt.
-         - Full JSON Export / Import backup & per-section `"Reset to site defaults"` button.
-         - **Unified Owner Inbox**: View, search, filter by status (`all` / `new` / `replied` / `archived`), update status (`ifRevision`), delete, and reply via Email or WhatsApp for every configured Active Site collection (`inquiries`, `orders`).
+- **Zero build step for consumers, one lazy runtime dependency.** Everything in `src/` is standard ESM JavaScript paired with strict hand-authored `.d.ts` files (`test/exports.test.js` enforces 1:1 parity). Only `libheif-js` is in `dependencies`, imported dynamically in `src/client.js` on the first HEIC upload in a browser that cannot decode HEIC natively.
+- **SiteDO + R2 as sole source of truth.** Production content lives in `cms`, staged changes live in `cms_drafts`, agent proposals live in `cms_submissions`, and photos live in R2 (`/_kitshn/uploads/<id>`). Static builds fetch live content via `kitshn-cms/fetch` rather than committing mutable content JSON into Git.
+- **Atomic commits under kitshn's 256 KiB row limit.** Every section payload stays below `MAX_SECTION_BYTES` (240 KiB) and is written to an immutable row before swapping the manifest or draft metadata row with optimistic concurrency (`ifRevision`).
 
-## Storage Layout (Within kitshn Limits)
+## Storage model
 
-- `config.storage` selects the backend. `{ kind: "collection", collection: "cms" }` uses a collection with `rules: { read: "view", create: "control", update: "control", delete: "control" }`, so kitshn refuses a publish from anyone without `control`. `{ kind: "kv" }` is the default for compatibility; kitshn lets any Member with `use` write shared KV.
-- One manifest (`cms-manifest` key, or row `manifest`) stores `{ version: number, updatedAt: string, sections: Record<sectionId, entryKey> }`. A public page load reads it in **1 single small request** and fetches only the entries it names.
-- Each published section version is an immutable entry: KV key `cms-sec-<sectionId>-<stamp>` or row `sec-<sectionId>-<stamp>` holding `{ sectionId, value }`. Each stays below 240 KiB.
-- A publish writes new entries create-only, swaps the manifest with one `ifRevision` write (`ifVersion: 0` on the first publish), then deletes the entries the old manifest named. A failure before the swap leaves the published manifest untouched. A stale manifest fails the swap with a conflict. A reader that finds a named entry already deleted re-reads the manifest once.
-- A tab caches the published overrides it read in sessionStorage (`kcms:cache:v1:kv` or `kcms:cache:v1:col:<collection>`). The next page paints them synchronously, then reads the manifest and fetches only the sections whose immutable key changed. A publish writes through; an emptied manifest removes the entry and patches the defaults back. `config.cache: false` turns it off.
-- A legacy KV manifest with `sections: string[]` still reads, mapping each id to `cms-sec-<id>`; the next publish migrates it.
-- Uploaded photos are stored via `kitshn.upload(file)` in R2 and referenced by their returned `/_kitshn/uploads/<id>` URL along with `width`, `height`, `alt`, and `uploadId`.
+### 1. Live published store (`cms` collection, or legacy KV)
+- **Manifest row `manifest`**: `{ version: number, updatedAt: string, sections: Record<sectionId, rowId> }`.
+- **Section rows `sec-<sectionId>-<stamp>`**: `{ sectionId, value }`, create-only (`<= 64` char row ID, `<= 240 KiB`).
+- **Publish sequence (`saveCmsSections`)**:
+  1. Validate every changed section size before writing.
+  2. Create new immutable `sec-*` rows.
+  3. Swap `manifest` conditionally (`ifRevision` of read manifest, or create-only on first publish).
+  4. Best-effort delete superseded `sec-*` rows. On a 4xx refusal in step 3, delete the newly created rows; on a lost reply (network/5xx), keep them because the manifest swap may have committed.
 
-## Security Model
-
-- **Who can publish**: the collection backend makes kitshn enforce `control` on every write. The editor's `me.canControl` check only decides what UI to show.
-- **What content can do**: the hydrator writes text through `textContent` and URLs through `sanitizeUrl` (relative paths, `#`, `http(s):`, and `mailto:`/`tel:` for links only).
-- **Who is visible**: public pages open no live socket; only editors with `live: true` do.
-- **Orders survive lost replies**: public forms use kitshn's recoverable create when the Site offers it. The page keeps the handle and a digest of the data, never the data, in sessionStorage.
-
-## Package Exports (`package.json`)
-
-```json
-{
-  "name": "kitshn-cms",
-  "version": "1.0.0",
-  "type": "module",
-  "exports": {
-    ".": { "types": "./src/index.d.ts", "import": "./src/index.js" },
-    "./client": { "types": "./src/client.d.ts", "import": "./src/client.js" },
-    "./hydrate": { "types": "./src/hydrate.d.ts", "import": "./src/hydrate.js" },
-    "./editor": { "types": "./src/editor.d.ts", "import": "./src/editor.js" },
-    "./widgets": { "types": "./src/widgets.d.ts", "import": "./src/widgets.js" },
-    "./styles.css": "./src/styles.css"
+### 2. Versioned public drafts (`cms_drafts` collection)
+- **Metadata row `draft-<slug>`** (slug matches `[a-z0-9][a-z0-9-]{0,39}`):
+  ```json
+  {
+    "id": "spring-launch",
+    "title": "Spring Launch",
+    "baseRevision": "r...",
+    "schemaVersion": 1,
+    "code": { "branch": "redesign/spring", "pullRequest": 14, "previewUrl": "https://pr-14.example.com/" },
+    "sections": { "small_section": { "...": "optional inline agent patch" } },
+    "sectionKeys": { "home": "dsec-spring-launch-home-..." },
+    "updatedAt": "2026-12-20T00:00:00.000Z"
   }
-}
+  ```
+- **Section rows `dsec-<slug>-<sec>-<stamp>`**: `{ draftId, sectionId, value }`, immutable (`<= 64` char row ID, `<= 240 KiB`).
+- **Hybrid read (`loadDraft`)**: Reads `draft-<slug>` and resolves both inline `sections` (1-call agent `site.rows_mutate` writes) and `sectionKeys` rows in parallel. `sectionKeys` wins if both name the same section.
+- **Safe update (`saveDraft`)**: Writes `dsec-*` rows only for sections passed in `input.sections` (so metadata updates like attaching `code.previewUrl` rewrite zero section rows), patches `draft-<slug>` with `ifRevision`, clears any migrated inline keys, and best-effort retires superseded `dsec-*` rows.
+- **Promotion (`publishDraft`)**: Loads current live `cms` and the draft. If `draft.baseRevision` differs from live `manifestRevision` and `force` is not set, returns `{ ok: false, reason: "base_changed", baseRevision, currentRevision }` without mutating live `cms`. Otherwise merges `draft.sections` over live `store`, promotes via `saveCmsSections`, and deletes the draft (unless `keepDraft: true`).
+
+### 3. Agent draft submissions (`cms_submissions` collection)
+- Agents without direct `control` write access to `cms_drafts` create a row in `cms_submissions`:
+  `{ submissionId?, draftId, title?, baseRevision?, schemaVersion?, note?, sections: Record<sectionId, unknown> }`.
+- Owners review pending rows in the Studio **Drafts** tab. `applySubmission` validates that every key in `sections` is a known section ID (when `config.sections` is configured), merges the patch into `draft-<draftId>` via `saveDraft`, and deletes the submission row.
+
+### 4. Session cache invariant
+- Live published overrides are cached per tab in `sessionStorage` (`kcms:cache:v1:col:<collection>` or `kcms:cache:v1:kv`) so repeat page loads paint immediately (`reason: "cache"`) and revalidate by reading only the manifest plus any section whose immutable key changed.
+- When `?draft=<slug>` or `previewMode: true` is active, `hydrateCms` never reads from or writes to the live `sessionStorage` cache.
+
+## Trusted-editor → cross-origin PR preview bridge
+
+PR preview deployments run on separate isolated hosts with no production `SiteDO` and no production session cookies:
+
 ```
+┌───────────────────────────────────────────┐      postMessage (exact targetOrigin)      ┌──────────────────────────────────────────┐
+│ Production Studio (https://prod.example)  │ ─── { type: "kcms:preview-apply",     ───► │ PR Preview Iframe (https://pr-7.example) │
+│ • Authenticated owner (`control`)         │       data, baseOrigin, draftId }          │ • previewMode: true                      │
+│ • Reads/writes production SiteDO + R2     │                                            │ • trustedPreviewOrigins: [prod origin]   │
+│ • Verifies event.origin === targetOrigin  │ ◄── { type: "kcms:preview-ready",     ──── │ • Verifies origin ∈ trusted AND          │
+│   AND event.source === iframe.contentWin  │       path, schemaVersion }                │   event.source === window.parent         │
+└───────────────────────────────────────────┘                                            │ • Rewrites /_kitshn/uploads/... -> prod  │
+                                                                                         └──────────────────────────────────────────┘
+```
+
+- Neither side ever passes `"*"` to `postMessage` or trusts `"*"` in `trustedPreviewOrigins`.
+- `sanitizePreviewUrl` and `sanitizeOrigin` accept only `https://` or local `http://127.0.0.1` / `http://localhost`.
+- If a PR preview host is opened standalone outside an iframe, `initCmsEditor` skips touching `SiteDO` and renders a non-intrusive banner linking to `productionAdminUrl`.
+
+## Build-time fetch (`kitshn-cms/fetch`)
+
+`src/fetch.js` uses only standard Web `fetch` and relative imports (zero browser globals, zero Node-only imports):
+- `fetchLiveCmsContent` reads `GET /_kitshn/data/<collection>/manifest`, fetches all named section rows in parallel (re-reading the manifest once if a section row was retired mid-fetch), optionally overlays a draft from `cms_drafts`, and optionally rewrites `/_kitshn/uploads/<id>` strings to `rewriteUploadsOrigin`.
+- `createEmptyStore(sections)` derives clean structural defaults from `SectionSchema[]` via `defaultsForFields` when no baseline JSON files exist in Git.
+
+## Media lifecycle
+
+- Uploads go through `uploadImage` (resize to `<= 1600 px`, WebP/JPEG conversion, lazy HEIC conversion via `libheif-js`) to `/_kitshn/uploads/<id>`.
+- `listUploads()` queries `sdk.uploads.list()` (falling back to `GET /_kitshn/uploads`, returning `[]` when unavailable).
+- Settings **Clean unused uploads** scans `listUploads()` against `collectReferencedUploadIds([live.store, live.overrides, ...allDrafts, currentSession])` and deletes only confirmed unreferenced uploads.
+
+## Package exports
+
+- `.` (`src/index.js`) — full runtime bundle (excluding `./fetch`)
+- `./client` (`src/client.js`) — SDK bridge, uploads, collections, KV, recoverable submissions
+- `./hydrate` (`src/hydrate.js`) — DOM hydrator, storage backend, session cache, `connectPreviewReceiver`
+- `./drafts` (`src/drafts.js`) — versioned drafts, publishing, submissions, URL & upload helpers
+- `./fetch` (`src/fetch.js`) — build-time live/draft fetcher & `createEmptyStore`
+- `./editor` (`src/editor.js`) — inline editing, Draft Banner, Save Clarification modals, Studio, Live Preview split pane
+- `./widgets`, `./path`, `./schema`, `./state`, `./inbox`, `./styles.css`

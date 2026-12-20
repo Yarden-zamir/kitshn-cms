@@ -150,6 +150,8 @@ export interface KitshnSdk {
   };
   upload(file: Blob, opts?: { filename?: string }): Promise<any>;
   deleteUpload(id: string): Promise<unknown>;
+  uploads?: { list?(): Promise<any> };
+  listUploads?(): Promise<any>;
   [extra: string]: unknown;
 }
 
@@ -222,6 +224,7 @@ export declare function isHeicFile(file: (Blob & { readonly name?: string }) | n
  */
 export declare function prepareImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<PreparedImage>;
 export declare function uploadImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<UploadedImage>;
+export declare function listUploads(): Promise<UploadedImage[]>;
 export declare function deleteUpload(id: string): Promise<void>;
 export declare const PENDING_SUBMISSION_PREFIX: "kitshn-cms:pending:";
 export declare function submitCollectionRow(

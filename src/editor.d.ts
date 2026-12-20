@@ -1,4 +1,5 @@
 import type { Me, UploadedImage } from "./client.js";
+import type { CmsDraftCodeLink, CmsDraftLoaded, CmsDraftSaved, CmsDraftSummary, CmsSubmission, PublishDraftResult } from "./drafts.js";
 import type { FieldContext } from "./fields.js";
 import type { CmsConfig, CmsLoadResult } from "./hydrate.js";
 import type { GalleryField, ImageField } from "./schema.js";
@@ -39,10 +40,24 @@ export interface CmsSession {
   readonly meta: CmsLoadResult | null;
   readonly store: EditorStore | null;
   readonly state: EditorState | null;
-  /** Loads published content with every section's revision (once). */
+  /** Active draft slug being edited, or null when editing the live site. */
+  readonly draftId: string | null;
+  /** Loaded active draft metadata and sections, or null. */
+  readonly draft: CmsDraftLoaded | null;
+  /** True when `draftId` was requested but no matching draft row existed. */
+  readonly draftNotFound: boolean;
+  /** Cached list of drafts in `cms_drafts`. */
+  readonly drafts: ReadonlyArray<CmsDraftSummary>;
+  /** Cached list of pending agent submissions in `cms_submissions`. */
+  readonly submissions: ReadonlyArray<CmsSubmission>;
+  /** Loads published content (and active draft, if any) with every section's revision (once). */
   ensureLoaded(): Promise<void>;
-  /** Loads the latest published content and drops the draft. */
+  /** Loads the latest published content (and active draft, if any) and drops unsaved edits. */
   reload(): Promise<void>;
+  /** Refreshes the drafts and agent submissions lists. */
+  refreshDrafts(): Promise<void>;
+  /** Switches active editing context (`null` for live site, or a draft slug) and reloads. */
+  switchDraft(draftId: string | null): Promise<void>;
   subscribe(fn: (event: SessionEvent) => void): () => void;
   set(sectionId: string, path: string, value: unknown, opts?: { coalesce?: string }): void;
   dispatch(action: EditorAction): EditorState | null;
@@ -53,8 +68,25 @@ export interface CmsSession {
   hasOverride(sectionId: string): boolean;
   resetSection(sectionId: string): void;
   uploadImage(file: File, field?: ImageField | GalleryField): Promise<UploadedImage>;
-  /** Publishes the draft. Resolves false on failure; `status` says why. */
+  /** Publishes directly to live `cms`. Resolves false on failure; `status` says why. */
   save(): Promise<boolean>;
+  /** Saves current edits (or forks the active draft) into a brand new draft row in `cms_drafts`. */
+  saveAsNewDraft(opts: {
+    readonly id: string;
+    readonly title: string;
+    readonly code?: CmsDraftCodeLink | null;
+    readonly includeCurrentEdits?: boolean;
+  }): Promise<{ readonly ok: true; readonly draft: CmsDraftSaved } | { readonly ok: false; readonly error: string; readonly isConflict?: boolean }>;
+  /** Updates the active draft in `cms_drafts` with `ifRevision` check (live site untouched). */
+  updateCurrentDraft(opts?: {
+    readonly title?: string;
+    readonly code?: CmsDraftCodeLink | null;
+  }): Promise<{ readonly ok: true; readonly draft: CmsDraftSaved } | { readonly ok: false; readonly error: string; readonly isConflict?: boolean }>;
+  /** Saves unsaved edits to the active draft and promotes it atomically to live `cms`. */
+  publishCurrentDraft(opts?: {
+    readonly force?: boolean;
+    readonly keepDraft?: boolean;
+  }): Promise<PublishDraftResult | { readonly ok: false; readonly reason: "draft_save_failed"; readonly error: string }>;
   fieldContext(sectionId: string, ui: Map<string, any>, host: Element): FieldContext;
 }
 
@@ -63,6 +95,7 @@ export interface StudioOpenOptions {
   readonly focus?: { readonly sectionId: string; readonly path: string };
   readonly section?: string;
   readonly collection?: string;
+  readonly drafts?: boolean;
   readonly settings?: boolean;
 }
 

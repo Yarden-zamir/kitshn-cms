@@ -32,6 +32,16 @@ export declare function confirmDialog<T = boolean>(
   host: Element,
   opts: { title?: string; message: string; choices?: ReadonlyArray<DialogChoice<T>>; cancelLabel?: string },
 ): Promise<T | null>;
+export declare function modalDialog(
+  host: Element,
+  opts: {
+    title?: string;
+    body?: Child;
+    actions?: Child;
+    onClose?: () => void;
+    className?: string;
+  },
+): { dialog: HTMLDivElement; overlay: HTMLDivElement; close: () => void };
 export declare function toast(host: Element, message: string, kind?: "info" | "success" | "error", ms?: number): HTMLElement;
 export declare function downloadJson(filename: string, data: unknown): void;
 export declare function pickFiles(opts?: { accept?: string; multiple?: boolean }): Promise<File[]>;

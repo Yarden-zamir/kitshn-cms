@@ -1,6 +1,9 @@
 // The demo site's content defaults and editor schema. A real site imports its own data files here.
 const photo = (n, alt, caption = "") => ({ src: `/examples/img/photo${n}.svg`, alt, caption, width: 1600, height: 1000 });
 
+export const storage = { kind: "collection", collection: "cms" };
+export const drafts = { collection: "cms_drafts", submissionsCollection: "cms_submissions", param: "draft", schemaVersion: 1 };
+
 export const defaults = {
   home: {
     hero: [photo(1, "Workshop at dawn"), photo(2, "Olive wood grain"), photo(3, "Finished bathtub")],

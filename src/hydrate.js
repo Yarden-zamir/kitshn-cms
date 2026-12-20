@@ -27,6 +27,7 @@ import {
   subscribeCollection,
   subscribeKv,
 } from "./client.js";
+import { getActiveDraftId, loadDraft, resolveDraftsConfig, rewriteUploadUrls, sanitizeOrigin } from "./drafts.js";
 import { cloneJson, deepMerge, getByPath, isPlainObject } from "./path.js";
 
 export const MANIFEST_KEY = "cms-manifest";
@@ -41,7 +42,7 @@ export const MAX_SECTION_BYTES = 240 * 1024;
 /** The legacy mutable key of a section, `cms-sec-<id>`, which manifests with a `sections` array name. */
 export const sectionKey = (sectionId) => SECTION_KEY_PREFIX + sectionId;
 
-const COLLECTION_NAME = /^[a-z][a-z0-9-]{0,62}$/;
+const COLLECTION_NAME = /^[a-z][a-z0-9_-]{0,63}$/;
 
 /** The storage backend of a config: `{ kind: "kv" }` unless `config.storage` names a collection. */
 export function resolveStorage(storage) {
@@ -805,21 +806,94 @@ function emit(name, detail) {
 }
 
 /**
- * Loads published overrides once, applies them to the page and caches the runtime on `window.__kitshnCms`. Never
- * throws.
+ * Connects a preview iframe receiver to a trusted parent editor via `postMessage`.
+ * Strictly validates BOTH `event.origin` (against `config.trustedPreviewOrigins`, never `"*"`) AND
+ * `event.source === window.parent`. Rewrites relative `/_kitshn/uploads/...` URLs using `baseOrigin` before calling
+ * `runtime.apply(merged, "preview")`. Returns an unsubscribe function.
+ */
+export function connectPreviewReceiver(runtime, opts = {}) {
+  const config = runtime?.config ?? {};
+  const rawOrigins = Array.isArray(config.trustedPreviewOrigins) ? config.trustedPreviewOrigins : [];
+  const trusted = new Set();
+  for (const item of rawOrigins) {
+    const safe = sanitizeOrigin(item);
+    if (safe) trusted.add(safe);
+  }
+  const win = opts.window ?? (typeof window !== "undefined" ? window : null);
+  const doc = opts.document ?? (typeof document !== "undefined" ? document : null);
+  if (!trusted.size || !win || !win.parent || win.parent === win || typeof win.addEventListener !== "function") {
+    return () => {};
+  }
+
+  let schemaVersion = 1;
+  try {
+    schemaVersion = resolveDraftsConfig(config).schemaVersion;
+  } catch {
+    schemaVersion = 1;
+  }
+
+  const onMessage = (event) => {
+    if (!event || typeof event.origin !== "string" || !trusted.has(event.origin)) return;
+    if (event.source !== win.parent) return;
+    const msg = event.data;
+    if (!isPlainObject(msg) || msg.type !== "kcms:preview-apply" || !isPlainObject(msg.data)) return;
+    const safeBase = typeof msg.baseOrigin === "string" ? sanitizeOrigin(msg.baseOrigin) : null;
+    const incoming = safeBase ? rewriteUploadUrls(msg.data, safeBase) : msg.data;
+    const merged = mergeStore(config.defaults ?? {}, incoming);
+    runtime.previewEmbedded = true;
+    runtime.apply(merged, "preview");
+    emit("kcms:hydrated", { store: merged, reason: "preview", draftId: typeof msg.draftId === "string" ? msg.draftId : null });
+  };
+
+  win.addEventListener("message", onMessage);
+
+  const readyMsg = {
+    type: "kcms:preview-ready",
+    path: win.location?.pathname ?? "/",
+    schemaVersion,
+  };
+  let refOrigin = null;
+  if (typeof doc?.referrer === "string" && doc.referrer) {
+    refOrigin = sanitizeOrigin(doc.referrer);
+  }
+  const targets = refOrigin && trusted.has(refOrigin) ? [refOrigin] : [...trusted];
+  for (const targetOrigin of targets) {
+    try {
+      win.parent.postMessage(readyMsg, targetOrigin);
+    } catch {
+      // Ignore unreachable parent targets.
+    }
+  }
+
+  return () => {
+    win.removeEventListener("message", onMessage);
+  };
+}
+
+/**
+ * Loads published overrides once (plus an active `?draft=<id>` when present), applies them to the page and caches
+ * the runtime on `window.__kitshnCms`. Never throws.
  *
  * Opens no live socket by default. A `/_kitshn/live` socket shares the names of signed-in visitors through presence
  * and counts toward the Site's anonymous socket limit, so `live: true` follows published edits only for a caller
  * with `control` (an editor). A page can still opt a visitor in explicitly with `runtime.startLive()`.
  *
- * Unless `config.cache` is false, the overrides this tab cached on an earlier page are painted synchronously, before
- * any request (`reason: "cache"`), and then revalidated: the manifest is read, only sections with a new key are
- * fetched, and only sections that changed are patched again. A section the server no longer overrides is patched
- * back to its defaults.
+ * Unless `config.cache` is false (or a draft / preview mode is active), the overrides this tab cached on an earlier
+ * page are painted synchronously, before any request (`reason: "cache"`), and then revalidated: the manifest is
+ * read, only sections with a new key are fetched, and only sections that changed are patched again. A section the
+ * server no longer overrides is patched back to its defaults.
  */
 export async function hydrateCms(config = {}) {
   const root = config.root ?? (typeof document === "undefined" ? null : document);
-  const cached = config.cache === false ? null : readCmsCache(config.storage);
+  let draftsCfg = { enabled: false, param: "draft", schemaVersion: 1 };
+  try {
+    draftsCfg = resolveDraftsConfig(config);
+  } catch (error) {
+    console.warn("[kitshn-cms] invalid drafts config", error);
+  }
+  const activeDraftId = !config.previewMode && draftsCfg.enabled ? getActiveDraftId(undefined, draftsCfg.param) : null;
+  const useLiveCache = config.cache !== false && activeDraftId === null && !config.previewMode;
+  const cached = useLiveCache ? readCmsCache(config.storage) : null;
   /** @type {string[]} */
   const painted = [];
   if (cached) {
@@ -827,19 +901,55 @@ export async function hydrateCms(config = {}) {
       const store = mergeStore(config.defaults ?? {}, cached.overrides);
       painted.push(...Object.keys(cached.overrides));
       applyCmsToDom(store, config, root, "cache", painted);
-      emit("kcms:hydrated", { store, reason: "cache" });
+      emit("kcms:hydrated", { store, reason: "cache", draftId: null });
     } catch (error) {
       console.warn("[kitshn-cms] could not apply cached content", error);
     }
   }
-  const result = await loadCmsStore(config, { cached });
+  const loadConfig = useLiveCache ? config : { ...config, cache: false };
+  const result = config.previewMode
+    ? makeResult({
+        store: mergeStore(config.defaults ?? {}, {}),
+        defaults: config.defaults ?? {},
+        overrides: {},
+        manifest: normalizeManifest(null),
+        manifestRevision: null,
+        manifestVersion: 0,
+        revisions: {},
+        versions: {},
+        storage: { kind: "kv" },
+        available: false,
+        hasOverrides: false,
+        errors: [],
+      })
+    : await loadCmsStore(loadConfig, { cached });
+  let loadedDraft = null;
+  let draftNotFound = false;
+  if (activeDraftId !== null) {
+    try {
+      loadedDraft = await loadDraft(config, activeDraftId);
+      draftNotFound = loadedDraft === null;
+    } catch (error) {
+      console.warn(`[kitshn-cms] could not load draft "${activeDraftId}"`, error);
+      draftNotFound = true;
+    }
+  }
+  const initialStore = loadedDraft ? mergeStore(result.store, loadedDraft.sections) : result.store;
+
   /** @type {(() => void) | null} */
   let stopLive = null;
+  /** @type {(() => void) | null} */
+  let stopPreview = null;
   /** @type {any} */
   const runtime = {
     config,
     result,
-    store: result.store,
+    store: initialStore,
+    draftId: activeDraftId,
+    draft: loadedDraft,
+    draftRevision: loadedDraft?.revision ?? null,
+    draftNotFound,
+    previewEmbedded: false,
     editing: false,
     stale: false,
     apply(store, reason = "preview") {
@@ -847,18 +957,37 @@ export async function hydrateCms(config = {}) {
       return applyCmsToDom(store, config, root, reason);
     },
     async refresh() {
-      const useCache = config.cache !== false;
-      const next = await loadCmsStore(config, { cached: useCache ? readCmsCache(config.storage) : null });
+      const canCache = config.cache !== false && runtime.draftId === null && !config.previewMode;
+      const next = await loadCmsStore(canCache ? config : { ...config, cache: false }, {
+        cached: canCache ? readCmsCache(config.storage) : null,
+      });
       // A refresh follows a known change: a failed one must not leave the older content for the next page.
-      if (useCache && next.errors.length) clearCmsCache(config.storage);
+      if (canCache && next.errors.length) clearCmsCache(config.storage);
       runtime.result = next;
-      runtime.store = next.store;
+      if (runtime.draftId !== null) {
+        try {
+          const nextDraft = await loadDraft(config, runtime.draftId);
+          runtime.draft = nextDraft;
+          runtime.draftRevision = nextDraft?.revision ?? null;
+          runtime.draftNotFound = nextDraft === null;
+          runtime.store = nextDraft ? mergeStore(next.store, nextDraft.sections) : next.store;
+        } catch {
+          runtime.store = next.store;
+        }
+      } else {
+        runtime.store = next.store;
+      }
       runtime.stale = false;
-      applyCmsToDom(next.store, config, root, "live");
-      emit("kcms:hydrated", { store: next.store, reason: "live" });
+      applyCmsToDom(runtime.store, config, root, "live");
+      emit("kcms:hydrated", { store: runtime.store, reason: "live", draftId: runtime.draftId });
       return next;
     },
-    stop() {},
+    stop() {
+      if (stopLive) stopLive();
+      stopLive = null;
+      if (stopPreview) stopPreview();
+      stopPreview = null;
+    },
     startLive() {
       if (stopLive) return;
       let backend;
@@ -886,26 +1015,28 @@ export async function hydrateCms(config = {}) {
             .then((e) => e && onManifest({ version: e.version, revision: e.revision }))
             .catch(() => {});
       });
-      runtime.stop = () => {
-        if (stopLive) stopLive();
-        stopLive = null;
-        runtime.stop = () => {};
-      };
     },
   };
-  // The HTML already shows the defaults: patch only the sections with published overrides, minus those the cache
-  // already painted with the same entry, plus cached sections the server no longer overrides (back to defaults). A
-  // failed read keeps what the cache painted.
-  const changed = Object.keys(result.overrides).filter(
-    (id) => !(painted.includes(id) && reusable(cached, id, result.manifest.sections[id])),
+  // The HTML already shows the defaults: patch only the sections with published overrides (or active draft sections),
+  // minus those the cache already painted with the same entry, plus cached sections the server no longer overrides
+  // (back to defaults). A failed read keeps what the cache painted.
+  const changedSet = new Set(
+    Object.keys(result.overrides).filter(
+      (id) => !(painted.includes(id) && reusable(cached, id, result.manifest.sections[id])),
+    ),
   );
-  if (result.available && result.errors.length === 0) for (const id of painted) if (!Object.hasOwn(result.overrides, id)) changed.push(id);
-  if (changed.length) applyCmsToDom(result.store, config, root, "load", changed);
-  if (config.live === true && result.available) {
+  if (loadedDraft) for (const id of Object.keys(loadedDraft.sections)) changedSet.add(id);
+  if (result.available && result.errors.length === 0) for (const id of painted) if (!Object.hasOwn(result.overrides, id)) changedSet.add(id);
+  const changed = [...changedSet];
+  if (changed.length) applyCmsToDom(runtime.store, config, root, "load", changed);
+  if (Array.isArray(config.trustedPreviewOrigins) && config.trustedPreviewOrigins.length > 0) {
+    stopPreview = connectPreviewReceiver(runtime);
+  }
+  if (config.live === true && result.available && !config.previewMode) {
     const me = await getMe();
     if (me.signedIn && me.canControl) runtime.startLive();
   }
   if (typeof globalThis !== "undefined") globalThis.__kitshnCms = runtime;
-  emit("kcms:hydrated", { store: result.store, reason: "load" });
+  emit("kcms:hydrated", { store: runtime.store, reason: "load", draftId: runtime.draftId });
   return runtime;
 }
