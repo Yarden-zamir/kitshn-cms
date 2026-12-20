@@ -518,6 +518,7 @@ html[data-cms-editing="true"] :is([data-cms-text], [data-cms-lines], [data-cms-p
   outline: 1.5px dashed color-mix(in srgb, var(--cms-accent, #2f6f5e) 70%, transparent);
   outline-offset: 3px;
   cursor: pointer;
+  pointer-events: auto !important;
   transition: outline-color 0.15s, background-color 0.15s;
 }
 

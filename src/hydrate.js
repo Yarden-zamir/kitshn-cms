@@ -1052,7 +1052,7 @@ export function connectPreviewReceiver(runtime, opts = {}) {
         inlineStyle = doc.createElement("style");
         inlineStyle.setAttribute("data-kcms-preview-inline-style", "");
         inlineStyle.textContent =
-          `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}){outline:1.5px dashed rgba(47,111,94,.6);outline-offset:3px;cursor:pointer;}` +
+          `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}){outline:1.5px dashed rgba(47,111,94,.6);outline-offset:3px;cursor:pointer;pointer-events:auto !important;}` +
           `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):hover,html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):focus-visible{outline:2px solid #2f6f5e;outline-offset:3px;}` +
           `html[data-cms-editing="true"] .kcms-editing-target{outline:2.5px solid #c8794a !important;outline-offset:4px;}` +
           `.kcms-preview-edit-badge{position:fixed;z-index:2147483000;display:inline-flex;align-items:center;padding:3px 7px;border-radius:6px;background:#2f6f5e;color:#fff;font:600 11px/1.15 system-ui,sans-serif;pointer-events:none;box-shadow:0 4px 12px rgba(28,31,30,.24);transform:translateY(-100%);}` +
