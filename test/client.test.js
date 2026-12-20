@@ -14,6 +14,7 @@ import {
   kvSet,
   listCollectionRows,
   listUploads,
+  listUploadsDetailed,
   loadKitshnSdk,
   patchCollectionRow,
   prepareImage,
@@ -169,8 +170,29 @@ test("image helpers: fitWithin never enlarges; Node uploads the original file", 
   assert.equal(listed.length, 1);
   assert.equal(listed[0].id, "up1");
   assert.equal(listed[0].src, "/_kitshn/uploads/up1");
+  const detailed = await listUploadsDetailed();
+  assert.equal(detailed.supported, true);
+  assert.equal(detailed.uploads.length, 1);
 
-  // Without SDK, listUploads returns [] cleanly.
+  // Empty supported list vs unsupported 404/405 vs missing SDK.
+  const emptySdk = createMockSdk();
+  setKitshnSdk(emptySdk);
+  assert.deepEqual(await listUploadsDetailed(), { supported: true, uploads: [] });
+
+  const unsupportedSdk = {
+    ...createMockSdk(),
+    uploads: {
+      async list() {
+        throw new MockKitshnError(404, "Not found");
+      },
+    },
+  };
+  setKitshnSdk(unsupportedSdk);
+  assert.deepEqual(await listUploadsDetailed(), { supported: false, uploads: [] });
+  assert.deepEqual(await listUploads(), []);
+
+  // Without SDK, listUploads returns [] and listUploadsDetailed reports supported: false.
   setKitshnSdk(null);
   assert.deepEqual(await listUploads(), []);
+  assert.deepEqual(await listUploadsDetailed(), { supported: false, uploads: [] });
 });

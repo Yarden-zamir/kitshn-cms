@@ -101,7 +101,7 @@ export type PublishDraftResult =
   | {
       readonly ok: false;
       readonly reason: "base_changed";
-      readonly baseRevision: string;
+      readonly baseRevision: string | null;
       readonly currentRevision: string;
     }
   | {

@@ -586,7 +586,6 @@ export async function publishDraft(config = {}, draftId, opts = {}) {
 
   if (
     !opts.force &&
-    draft.baseRevision !== null &&
     live.manifestRevision !== null &&
     draft.baseRevision !== live.manifestRevision
   ) {

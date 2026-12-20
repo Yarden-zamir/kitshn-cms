@@ -68,7 +68,7 @@ export const sections = [
     id: "site",
     label: { en: "Contact & banner", he: "פרטי קשר ובאנר" },
     fields: [
-      { key: "phone", type: "text", label: { en: "Phone", he: "טלפון" }, dir: "ltr" },
+      { key: "phone", type: "phone", label: { en: "Phone", he: "טלפון" } },
       { key: "instagram", type: "url", label: "Instagram" },
       { key: "showBanner", type: "boolean", label: { en: "Show the banner", he: "הצגת באנר" } },
       { key: "banner", type: "bilingual", label: { en: "Banner text", he: "טקסט הבאנר" } },
@@ -84,7 +84,7 @@ export const sections = [
         itemNoun: { en: "video", he: "סרטון" },
         itemLabel: "{locale}.title",
         fields: [
-          { key: "youtubeId", type: "text", label: "YouTube ID", dir: "ltr" },
+          { key: "youtubeId", type: "youtube", label: "YouTube" },
           { type: "bilingual", label: { en: "Title", he: "כותרת" }, fields: [{ key: "title", type: "text", label: { en: "Title", he: "כותרת" } }] },
         ],
       },

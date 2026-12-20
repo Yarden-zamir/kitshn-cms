@@ -528,8 +528,9 @@ export function initYouTubeFacades(root = document) {
   };
   const onKey = (e) => {
     if (e.key !== "Enter" && e.key !== " ") return;
+    if (doc.documentElement.getAttribute("data-cms-editing") === "true") return;
     const el = e.target && e.target.closest ? e.target.closest("[data-yt-facade][role=button]") : null;
-    if (!el) return;
+    if (!el || !root.contains(el)) return;
     e.preventDefault();
     activate(el);
   };

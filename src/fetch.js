@@ -133,7 +133,7 @@ export async function fetchLiveCmsContent(options) {
   const base = options.defaults
     ? cloneJson(options.defaults)
     : Array.isArray(options.sections)
-      ? createEmptyStore(options.sections)
+      ? createEmptyStore(options.sections, options.locales ? { locales: options.locales } : undefined)
       : {};
   let content = mergeStore(base, live.overrides);
   let draft = null;

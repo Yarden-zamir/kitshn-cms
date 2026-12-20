@@ -5,8 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>kitshn-cms demo</title>
     <script>
-      if (new URLSearchParams(location.search).get("lang") === "he") {
-        document.documentElement.lang = "he";
+      const demoLang = new URLSearchParams(location.search).get("lang");
+      if (demoLang === "he" || demoLang === "ar") {
+        document.documentElement.lang = demoLang;
         document.documentElement.dir = "rtl";
       }
     </script>
@@ -66,7 +67,7 @@
       <div class="videos" id="videos"></div>
     </main>
     <footer>
-      <p>Call <a data-cms-text="site:phone" href="tel:0521234567">052-123-4567</a> · <a data-cms-href="site:instagram" href="https://instagram.com/example">Instagram</a></p>
+      <p>Call <a data-cms-text="site:phone" data-cms-tel="site:phone" href="tel:0521234567">052-123-4567</a> · <a data-cms-href="site:instagram" href="https://instagram.com/example">Instagram</a></p>
       <div data-cms-auth-slot></div>
     </footer>
 
@@ -77,7 +78,7 @@
       import { collections, defaults, drafts, sections, storage } from "/examples/cms-config.js";
 
       const locale = document.documentElement.lang;
-      for (const block of document.querySelectorAll("[data-lang-block]")) block.hidden = block.dataset.langBlock !== locale;
+      for (const block of document.querySelectorAll("[data-lang-block]")) block.hidden = block.dataset.langBlock !== (locale === "he" ? "he" : "en");
 
       let slideshow = null;
       let lastHero = JSON.stringify(defaults.home.hero);
@@ -110,6 +111,7 @@
 
       const config = {
         siteName: "Demo Woodshop",
+        siteUrl: "/examples/",
         locale,
         defaults,
         sections,

@@ -68,12 +68,10 @@ const UI_ICONS = {
   upload: "M12 16V4M7 9l5-5 5 5M5 20h14",
   download: "M12 4v12M7 11l5 5 5-5M5 20h14",
   refresh: "M20 11a8 8 0 10-2.3 5.7M20 5v6h-6",
-  gear: "M12 15a3 3 0 100-6 3 3 0 000 6zM19 12l2-1-1-3-2.2.2-1.3-1.3L16.7 4.7 14 3.6 13 5.6h-2l-1-2-2.7 1.1.2 2.2L6.2 8.2 4 8l-1 3 2 1v0l-2 1 1 3 2.2-.2 1.3 1.3-.2 2.2 2.7 1.1 1-2h2l1 2 2.7-1.1-.2-2.2 1.3-1.3 2.2.2 1-3z",
   external: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
   mail: "M4 6h16v12H4zM4 7l8 6 8-6",
   chat: "M5 19l1.3-3.6A7.5 7.5 0 1112 19.5a7.6 7.6 0 01-3.4-.8z",
   image: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9.5a1 1 0 100-.01",
-  search: "M10.5 4a6.5 6.5 0 104.2 11.5L20 20.8",
   check: "M5 12.5l4.5 4.5L19 7",
   draft: "M6 4h8l4 4v12H6zM14 4v4h4M9 12h6M9 16h4",
   eye: "M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6zM12 15a3 3 0 100-6 3 3 0 000 6z",
@@ -84,6 +82,25 @@ const UI_ICONS = {
 
 /** An editor icon by name. */
 export const uiIcon = (name, size = 18) => icon(document, UI_ICONS[name] ?? name, size);
+
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/** Keeps Tab / Shift+Tab cycling within `container`. */
+export function trapTab(container, event) {
+  if (!container || event.key !== "Tab") return;
+  const all = [...container.querySelectorAll(FOCUSABLE)].filter((el) => {
+    if (el.hidden || el.disabled) return false;
+    if (typeof el.closest === "function" && el.closest("[hidden]")) return false;
+    return true;
+  });
+  if (!all.length) return;
+  const visible = all.filter((el) => el.offsetParent !== null || el === document.activeElement);
+  const list = visible.length ? visible : all;
+  const i = list.indexOf(document.activeElement);
+  event.preventDefault();
+  if (i < 0) list[event.shiftKey ? list.length - 1 : 0].focus();
+  else list[(i + (event.shiftKey ? -1 : 1) + list.length) % list.length].focus();
+}
 
 /** A modal confirmation inside host. Resolves to the chosen option value, or null on cancel/Escape. */
 export function confirmDialog(host, { title, message, choices, cancelLabel }) {
@@ -101,30 +118,29 @@ export function confirmDialog(host, { title, message, choices, cancelLabel }) {
         e.stopPropagation();
         done(null);
       } else if (e.key === "Tab") {
-        const buttons = [...dialog.querySelectorAll("button")];
-        const i = buttons.indexOf(document.activeElement);
-        e.preventDefault();
-        buttons[(i + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length].focus();
+        trapTab(dialog, e);
       }
     };
+    const cancelBtn = cancelLabel ? btn(cancelLabel, () => done(null), { variant: "ghost" }) : null;
     const buttons = (choices ?? [{ label: "OK", value: true, variant: "primary" }]).map((c) =>
       btn(c.label, () => done(c.value), { variant: c.variant ?? "ghost" }),
     );
     const dialog = h(
       "div",
-      { class: "kcms-dialog", role: "alertdialog", attrs: { "aria-modal": "true", "aria-label": title ?? message } },
+      { class: "kcms-dialog", role: "alertdialog", attrs: { "aria-modal": "true", "aria-label": title ?? message }, tabindex: "-1" },
       title && h("h2", { class: "kcms-dialog-title", text: title }),
       h("p", { class: "kcms-dialog-text", text: message }),
-      h("div", { class: "kcms-dialog-actions" }, cancelLabel && btn(cancelLabel, () => done(null), { variant: "ghost" }), buttons),
+      h("div", { class: "kcms-dialog-actions" }, cancelBtn, buttons),
     );
     const overlay = h("div", { class: "kcms-dialog-overlay", onClick: (e) => e.target === overlay && done(null) }, dialog);
     host.append(overlay);
     document.addEventListener("keydown", onKey, true);
-    (buttons[buttons.length - 1] ?? dialog).focus();
+    const safeButton = cancelBtn ?? buttons.find((b) => !b.classList.contains("kcms-btn-danger")) ?? buttons[0] ?? dialog;
+    safeButton.focus();
   });
 }
 
-/** A custom modal dialog inside host. Returns `{ dialog, close }`. */
+/** A custom modal dialog inside host. Returns `{ dialog, overlay, close }`. */
 export function modalDialog(host, { title, body, actions, onClose, className }) {
   const opener = document.activeElement;
   let closed = false;
@@ -141,6 +157,8 @@ export function modalDialog(host, { title, body, actions, onClose, className }) 
       e.preventDefault();
       e.stopPropagation();
       close();
+    } else if (e.key === "Tab") {
+      trapTab(dialog, e);
     }
   };
   const dialog = h(
@@ -185,15 +203,24 @@ export function downloadJson(filename, data) {
 /** Opens the file picker. Resolves to the chosen files (empty when cancelled). */
 export function pickFiles({ accept = "image/*", multiple = false } = {}) {
   return new Promise((resolve) => {
+    let settled = false;
+    let focusTimer = 0;
+    const finish = (files) => {
+      if (settled) return;
+      settled = true;
+      if (focusTimer) clearTimeout(focusTimer);
+      if (typeof window !== "undefined") window.removeEventListener("focus", onFocus);
+      input.remove();
+      resolve(files);
+    };
+    const onFocus = () => {
+      if (focusTimer) clearTimeout(focusTimer);
+      focusTimer = setTimeout(() => finish([...(input.files ?? [])]), 400);
+    };
     const input = h("input", { type: "file", accept, multiple, style: { display: "none" } });
-    input.addEventListener("change", () => {
-      resolve([...(input.files ?? [])]);
-      input.remove();
-    });
-    input.addEventListener("cancel", () => {
-      resolve([]);
-      input.remove();
-    });
+    input.addEventListener("change", () => finish([...(input.files ?? [])]));
+    input.addEventListener("cancel", () => finish([]));
+    if (typeof window !== "undefined") window.addEventListener("focus", onFocus);
     document.body.append(input);
     input.click();
   });

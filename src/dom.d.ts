@@ -28,6 +28,7 @@ export interface DialogChoice<T> {
 export declare function h<K extends keyof HTMLElementTagNameMap>(tag: K, props?: ElementProps | null, ...children: Child[]): HTMLElementTagNameMap[K];
 export declare function btn(label: string, onClick: ((event: MouseEvent) => void) | null, opts?: ButtonOptions): HTMLButtonElement;
 export declare function uiIcon(name: string, size?: number): SVGSVGElement;
+export declare function trapTab(container: Element | null | undefined, event: KeyboardEvent): void;
 export declare function confirmDialog<T = boolean>(
   host: Element,
   opts: { title?: string; message: string; choices?: ReadonlyArray<DialogChoice<T>>; cancelLabel?: string },

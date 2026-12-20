@@ -16,13 +16,15 @@ export interface EditorConfig extends CmsConfig {
   /** Country calling code for local phone numbers in WhatsApp replies. Default "972". */
   readonly phoneCountryCode?: string;
   /** Overrides for editor strings, per locale. */
-  readonly strings?: Partial<Record<"en" | "he", Record<string, unknown>>>;
+  readonly strings?: Partial<Record<"en" | "he" | "ar" | (string & {}), Record<string, unknown>>>;
 }
 
 export interface SessionStatus {
   loading: boolean;
   loaded: boolean;
   saving: boolean;
+  /** Distinguishes draft saves from live publishes while `saving` is true. */
+  savingKind: "live" | "draft" | null;
   /** A publish hit a stale revision; reload before publishing again. */
   conflict: boolean;
   error: string | null;
@@ -48,6 +50,8 @@ export interface CmsSession {
   readonly draftNotFound: boolean;
   /** Cached list of drafts in `cms_drafts`. */
   readonly drafts: ReadonlyArray<CmsDraftSummary>;
+  /** Last error from `listDrafts`, or null when healthy. */
+  readonly draftsError: string | null;
   /** Cached list of pending agent submissions in `cms_submissions`. */
   readonly submissions: ReadonlyArray<CmsSubmission>;
   /** Loads published content (and active draft, if any) with every section's revision (once). */
@@ -58,6 +62,8 @@ export interface CmsSession {
   refreshDrafts(): Promise<void>;
   /** Switches active editing context (`null` for live site, or a draft slug) and reloads. */
   switchDraft(draftId: string | null): Promise<void>;
+  /** Updates active draft metadata in memory without discarding unsaved edits. */
+  syncDraftMeta(updated: CmsDraftSummary): void;
   subscribe(fn: (event: SessionEvent) => void): () => void;
   set(sectionId: string, path: string, value: unknown, opts?: { coalesce?: string }): void;
   dispatch(action: EditorAction): EditorState | null;
@@ -88,6 +94,8 @@ export interface CmsSession {
     readonly keepDraft?: boolean;
   }): Promise<PublishDraftResult | { readonly ok: false; readonly reason: "draft_save_failed"; readonly error: string }>;
   fieldContext(sectionId: string, ui: Map<string, any>, host: Element): FieldContext;
+  /** Removes document event listeners and cancels pending preview frames. */
+  destroy(): void;
 }
 
 export interface StudioOpenOptions {

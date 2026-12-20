@@ -5,6 +5,7 @@ import {
   contactOf,
   countByStatus,
   filterRows,
+  foldText,
   itemsTotal,
   mailtoUrl,
   normalizePhone,
@@ -27,11 +28,17 @@ test("statuses default to new and count per status", () => {
   assert.equal(rowStatus({ data: { state: "done" } }, { statusField: "state" }), "done");
 });
 
-test("filterRows by status and accent/niqqud-insensitive text", () => {
+test("filterRows by status and accent/niqqud/harakat-insensitive text values only", () => {
   assert.deepEqual(filterRows(rows, { status: "new" }).map((r) => r.id), ["1", "4"]);
   assert.deepEqual(filterRows(rows, { query: "SHALOM" }).map((r) => r.id), []);
   assert.deepEqual(filterRows(rows, { query: "שָׁלוֹם" }).map((r) => r.id), ["2"]);
   assert.deepEqual(filterRows(rows, { query: "bowl", status: "all" }).map((r) => r.id), ["4"]);
+  // Searches values only, not JSON keys like "message" or "itemsJson".
+  assert.deepEqual(filterRows(rows, { query: "itemsJson" }).map((r) => r.id), []);
+  // Arabic harakat, alef, teh marbuta and alef maksura normalization.
+  assert.equal(foldText("إِبْرَاهِيم"), foldText("ابراهيم"));
+  assert.equal(foldText("مَدْرَسَة"), foldText("مدرسه"));
+  assert.equal(foldText("مُوسَى"), foldText("موسي"));
 });
 
 test("phone numbers and reply links", () => {
@@ -68,6 +75,10 @@ test("rowFields and contactOf", () => {
     ["message", "text"],
   ]);
   assert.equal(rowFields(rows[3]).find((f) => f.key === "itemsJson").format, "items");
+  assert.equal(
+    rowFields({ data: { basket: '[{"name":"Cup","qty":1}]' } }, { itemsField: "basket" }).find((f) => f.key === "basket").format,
+    "items",
+  );
   assert.deepEqual(rowFields(rows[0], { fields: [{ key: "message", format: "multiline" }, { key: "missing" }] }).map((f) => f.key), ["message"]);
   assert.equal(contactOf(rows[1], {}, "phone"), "052-123-4567");
   assert.equal(contactOf(rows[0], {}, "email"), "dana@example.com");

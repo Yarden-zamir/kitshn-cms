@@ -22,19 +22,43 @@ export function countByStatus(rows, col) {
   return out;
 }
 
-const fold = (text) =>
-  String(text ?? "")
+/**
+ * Folds text for accent- and diacritic-insensitive search: lowercases, strips Latin marks, Hebrew niqqud and
+ * cantillation, Arabic harakat and tatweel, and normalizes Arabic alef, alef maksura and teh marbuta.
+ */
+export function foldText(text) {
+  return String(text ?? "")
     .toLowerCase()
     .normalize("NFKD")
-    .replace(/[\u0300-\u036f\u0591-\u05c7]/g, "");
+    .replace(/[\u0300-\u036f\u0591-\u05c7\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]/g, "")
+    .replace(/[إأآٱ]/g, "ا")
+    .replace(/ى/g, "ي")
+    .replace(/ة/g, "ه");
+}
 
-/** Rows that match a status ("all" for any) and a free-text query over every data value. */
+function collectValueStrings(node, out) {
+  if (typeof node === "string" || typeof node === "number" || typeof node === "boolean") {
+    out.push(String(node));
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectValueStrings(item, out);
+    return;
+  }
+  for (const v of Object.values(node)) collectValueStrings(v, out);
+}
+
+/** Rows that match a status ("all" for any) and a free-text query over every data value (not keys). */
 export function filterRows(rows, { status = "all", query = "" } = {}, col) {
-  const q = fold(query).trim();
+  const q = foldText(query).trim();
   return rows.filter((row) => {
     if (status !== "all" && rowStatus(row, col) !== status) return false;
     if (!q) return true;
-    return fold(JSON.stringify(row.data ?? {})).includes(q) || fold(row.id).includes(q);
+    const parts = [];
+    collectValueStrings(row.data ?? {}, parts);
+    if (row.id !== undefined && row.id !== null) parts.push(String(row.id));
+    return foldText(parts.join(" ")).includes(q);
   });
 }
 
@@ -96,7 +120,10 @@ export function parseItems(value) {
       const price = priceRaw === undefined ? null : Number(priceRaw);
       const quantity = Number.isFinite(qty) ? qty : 1;
       return {
-        name: typeof name === "object" ? (name.en ?? name.he ?? JSON.stringify(name)) : String(name ?? ""),
+        name:
+          typeof name === "object" && name !== null
+            ? (name.en ?? name.he ?? name.ar ?? Object.values(name).find((v) => typeof v === "string" && v) ?? JSON.stringify(name))
+            : String(name ?? ""),
         qty: quantity,
         price: price !== null && Number.isFinite(price) ? price : null,
         total: price !== null && Number.isFinite(price) ? price * quantity : null,
@@ -112,7 +139,8 @@ export function itemsTotal(lines) {
   return lines.reduce((sum, l) => sum + (l.total ?? 0), 0);
 }
 
-function guessFormat(key, value) {
+function guessFormat(key, value, col) {
+  if (col?.itemsField && key === col.itemsField) return "items";
   const k = key.toLowerCase();
   if (k.includes("email") || k === "mail") return "email";
   if (k.includes("phone") || k.includes("tel") || k.includes("whatsapp") || k === "mobile") return "phone";
@@ -128,10 +156,10 @@ export function rowFields(row, col) {
   if (col?.fields?.length)
     return col.fields
       .filter((f) => data[f.key] !== undefined && data[f.key] !== null && data[f.key] !== "")
-      .map((f) => ({ key: f.key, label: f.label, value: data[f.key], format: f.format ?? guessFormat(f.key, data[f.key]) }));
+      .map((f) => ({ key: f.key, label: f.label, value: data[f.key], format: f.format ?? guessFormat(f.key, data[f.key], col) }));
   return Object.keys(data)
     .filter((key) => key !== status && data[key] !== undefined && data[key] !== null && data[key] !== "")
-    .map((key) => ({ key, label: undefined, value: data[key], format: guessFormat(key, data[key]) }));
+    .map((key) => ({ key, label: undefined, value: data[key], format: guessFormat(key, data[key], col) }));
 }
 
 /** Finds a contact value in a row by configured key or a common name. */

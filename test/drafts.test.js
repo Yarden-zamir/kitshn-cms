@@ -341,6 +341,19 @@ test("publishDraft happy path, base_changed conflict guard, force override and k
   assert.equal(ok.draftDeleted, true);
   assert.equal(await loadDraft(config, "clean-pub"), null);
   assert.equal((await loadCmsStore(config)).store.site.phone, "050-FINAL");
+
+  // A draft created with baseRevision: null MUST also catch base_changed once live has a manifestRevision!
+  await saveDraft(config, {
+    id: "null-base",
+    title: "Null Base",
+    baseRevision: null,
+    sections: { site: { phone: "050-NULLBASE" } },
+  });
+  const nullBlocked = await publishDraft(config, "null-base");
+  assert.equal(nullBlocked.ok, false);
+  assert.equal(nullBlocked.reason, "base_changed");
+  assert.equal(nullBlocked.baseRevision, null);
+  assert.ok(nullBlocked.currentRevision);
 });
 
 test("agent submissions: listSubmissions, applySubmission (new + merge + validation) and dismissSubmission", async () => {

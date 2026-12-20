@@ -616,28 +616,49 @@ function extractUploads(body) {
 }
 
 /**
+ * Lists uploaded files on this site (`sdk.uploads.list()`, `sdk.listUploads()`, or `GET /_kitshn/uploads`),
+ * distinguishing an unsupported endpoint (404/405 or missing backend) from an empty upload list.
+ */
+export async function listUploadsDetailed() {
+  const sdk = await loadKitshnSdk();
+  if (!sdk) return { supported: false, uploads: [] };
+  try {
+    if (sdk.uploads && typeof sdk.uploads.list === "function")
+      return { supported: true, uploads: extractUploads(await sdk.uploads.list()) };
+    if (typeof sdk.listUploads === "function")
+      return { supported: true, uploads: extractUploads(await sdk.listUploads()) };
+  } catch (error) {
+    if (error && (error.status === 404 || error.status === 405)) return { supported: false, uploads: [] };
+    throw tagError(error);
+  }
+  if (typeof fetch !== "function" || typeof location === "undefined") return { supported: false, uploads: [] };
+  try {
+    const res = await fetch("/_kitshn/uploads", { method: "GET", credentials: "same-origin", cache: "no-store" });
+    if (res.status === 404 || res.status === 405) return { supported: false, uploads: [] };
+    if (!res.ok) {
+      const code = res.status === 401 || res.status === 403 ? "auth" : res.status === 429 ? "rate_limited" : "http";
+      throw new CmsError(`Listing uploads failed with HTTP ${res.status}.`, { code, status: res.status });
+    }
+    const ct = res.headers?.get?.("content-type") ?? "";
+    if (!ct.includes("json")) return { supported: false, uploads: [] };
+    return { supported: true, uploads: extractUploads(await res.json()) };
+  } catch (error) {
+    if (error instanceof CmsError) throw error;
+    return { supported: false, uploads: [] };
+  }
+}
+
+/**
  * Lists uploaded files on this site (`sdk.uploads.list()`, `sdk.listUploads()`, or `GET /_kitshn/uploads`).
  * Returns an empty array when no backend answers or upload listing is unavailable.
  */
 export async function listUploads() {
-  const sdk = await loadKitshnSdk();
-  if (!sdk) return [];
   try {
-    if (sdk.uploads && typeof sdk.uploads.list === "function") return extractUploads(await sdk.uploads.list());
-    if (typeof sdk.listUploads === "function") return extractUploads(await sdk.listUploads());
+    const res = await listUploadsDetailed();
+    return res.uploads;
   } catch (error) {
-    if (error && (error.status === 404 || error.status === 405)) return [];
-    throw tagError(error);
-  }
-  if (typeof fetch !== "function" || typeof location === "undefined") return [];
-  try {
-    const res = await fetch("/_kitshn/uploads", { method: "GET", credentials: "same-origin", cache: "no-store" });
-    if (!res.ok) return [];
-    const ct = res.headers?.get?.("content-type") ?? "";
-    if (!ct.includes("json")) return [];
-    return extractUploads(await res.json());
-  } catch {
-    return [];
+    if (error instanceof CmsError && error.code !== "unavailable") return [];
+    throw error;
   }
 }
 

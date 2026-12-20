@@ -11,12 +11,12 @@ A schema-driven CMS, live content hydrator, versioned drafts engine, owner inbox
 ## What a site gets
 
 - **Single authoritative source of truth (`SiteDO` + R2).** Store live site content in the `control`-only `cms` collection (`storage: { kind: "collection", collection: "cms" }`) and uploaded photos in R2 (`/_kitshn/uploads/<id>`). Set `authoritative: true` when `SiteDO` is the sole source of truth so Settings hides destructive "Reset to built-in default" controls while keeping JSON backup/restore.
-- **Versioned public drafts (`cms_drafts`).** Stage edits without touching the live site, share `/?draft=<slug>` with anyone (anonymous visitors see a clean draft pill; owners see the full Draft Banner with switcher, copy link, edit, Studio and Publish Draft), and promote atomically to live `cms` with `baseRevision` conflict protection.
+- **Versioned public drafts (`cms_drafts`).** Stage edits without touching the live site, share `/?draft=<slug>` with anyone (anonymous visitors see a clean draft pill; owners see the slim Draft Banner alongside the bottom floating toolbar), and promote atomically to live `cms` with `baseRevision` conflict protection. Drafts linked to a PR redesign `code.previewUrl` automatically mount the redesign host in a full-viewport iframe on `/?draft=<slug>` and stream edits — including cross-origin inline **Edit Page** — over `postMessage`.
 - **Clarified save workflow.** Editing live content offers **Publish Live** and **Save as New Draft…**. Editing an existing draft opens a 3-choice dialog: **Update draft**, **Save as a new draft…**, or **Publish draft to live site**.
 - **Agent draft submissions (`cms_submissions`).** External tools or agents propose section updates into `cms_submissions`; owners review and **Apply to Draft** or **Dismiss** in the Studio's Drafts tab.
-- **Trusted-editor cross-origin PR preview bridge.** Link a PR redesign preview URL (`code.previewUrl`) to a draft and open **Live Preview** inside the Studio. The Studio streams draft edits over `postMessage` to the exact preview origin (`trustedPreviewOrigins`, never `"*"`), rewriting `/_kitshn/uploads/...` to the production origin so uploaded photos render live in the redesigned layout.
-- **Build-time live content fetch (`kitshn-cms/fetch`).** Pull live `cms` (plus an optional `draftId` overlay and upload URL rewriting) directly during static builds (`Astro`, `Vite`, scripts) with zero browser globals, and derive empty structural defaults from `SectionSchema[]` via `createEmptyStore`.
-- **Inline editing, Content Studio, Owner Inbox & Media cleanup.** Discreet footer login slot, on-page inline editing, full-page `/admin/` Studio, bilingual EN + HE (RTL) UI, undo/redo, JSON backup/import, **Clean unused uploads** across live `cms` and all `cms_drafts`, plus slideshow, lightbox and YouTube facade widgets.
+- **Trusted-editor cross-origin PR preview bridge.** Link a PR redesign preview URL (`code.previewUrl`) to a draft to preview it both on `/?draft=<slug>` and inside Studio's split-screen **Live Preview**. Edits and inline-edit selections cross the iframe boundary strictly over exact-origin `postMessage` (`trustedPreviewOrigins`, never `"*"`), rewriting `/_kitshn/uploads/...` to the production origin so uploaded photos render live in the redesigned layout.
+- **Build-time live content fetch (`kitshn-cms/fetch`).** Pull live `cms` (plus an optional `draftId` overlay, `locales`, and upload URL rewriting) directly during static builds (`Astro`, `Vite`, scripts) with zero browser globals, and derive empty structural defaults from `SectionSchema[]` via `createEmptyStore`.
+- **Inline editing, Content Studio, Owner Inbox & Media cleanup.** Discreet footer login slot, on-page and cross-origin inline editing, full-page `/admin/` Studio, built-in EN + HE (RTL) + AR (RTL) UI, undo/redo, JSON backup/import, **Clean unused uploads** across live `cms`, `cms_drafts` and `cms_submissions`, plus slideshow, lightbox and YouTube facade widgets.
 
 ## Use it
 
@@ -128,12 +128,20 @@ Each value is `sectionId:path`. Paths use dots, `[n]` and `[key=value]`: `galler
 | Attribute | Effect |
 | --- | --- |
 | `data-cms-text` | Sets `textContent`. |
-| `data-cms-paragraphs` | Rebuilds `<p>` children from an array, copying the first `<p>`'s attributes. |
-| `data-cms-image` | Sets `src` and `alt` on `<img>`, and `width`/`height` where already declared. Drops stale `srcset`/`<source>`. Refuses unsafe URLs. |
-| `data-cms-href` | Sets `href` on `<a>`. Refuses unsafe URLs; allows `mailto:` and `tel:`. |
+| `data-cms-lines` | Renders newline-separated plain text with safe `<br>` elements (never `innerHTML`). |
+| `data-cms-paragraphs` | Rebuilds `<p>` children from an array, reusing the cached first `<p>` template. |
+| `data-cms-image` | Sets `src` and `alt` on `<img>` (explicit `""` clears `src`), and `width`/`height` where already declared. Drops stale `srcset`/`<source>`. Refuses unsafe URLs. |
+| `data-cms-bg` | Sets CSS `background-image: url(...)` from a safe URL or `ImageValue` (explicit `""` clears it). |
+| `data-cms-href` | Sets `href` on `<a>` (explicit `""` removes `href`). Refuses unsafe URLs; allows `mailto:` and `tel:`. |
+| `data-cms-tel` | Derives a safe `tel:` `href` on `<a>` from a raw phone string. |
+| `data-cms-mailto` | Derives a safe `mailto:` `href` on `<a>` from a raw email string. |
 | `data-cms-gallery` | Clones the first child (or `[data-cms-gallery-item]`) as a template, or calls `config.renderGallery`. |
-| `data-cms-show` | Toggles `hidden` from a boolean. |
+| `data-cms-show` | Toggles `hidden` from a boolean or truthy value (hides on `false`, `""`, `null` or `undefined`). |
 | `data-cms-list` + `data-cms-renderer="name"` | Calls `config.renderers[name](el, value)`. |
+
+## Field types
+
+`text`, `textarea`, `paragraphs`, `number`, `boolean`, `url`, `email`, `phone`, `youtube`, `select`, `image`, `gallery`, `object`, `bilingual`, and `list` (with `fields` for object lists plus optional `filterBy`, or `of` for primitive lists such as string arrays).
 
 ## Storage & caching
 
@@ -153,7 +161,7 @@ Each value is `sectionId:path`. Paths use dots, `[n]` and `[key=value]`: `galler
 
 | Import | Main exports |
 | --- | --- |
-| `kitshn-cms/client` | `loadKitshnSdk`, `getMe`, `login`, `logout`, `kvGet`, `kvSet`, `kvDelete`, `subscribeKv`, `uploadImage`, `listUploads`, `deleteUpload`, `prepareImage`, `isImageFile`, `isHeicFile`, `submitCollectionRow`, `checkPendingSubmission`, `forgetPendingSubmission`, `getCollectionRow`, `addCollectionRow`, `listCollectionRows`, `patchCollectionRow`, `deleteCollectionRow`, `setKitshnSdk` |
+| `kitshn-cms/client` | `loadKitshnSdk`, `getMe`, `login`, `logout`, `kvGet`, `kvSet`, `kvDelete`, `subscribeKv`, `uploadImage`, `listUploads`, `listUploadsDetailed`, `deleteUpload`, `prepareImage`, `isImageFile`, `isHeicFile`, `submitCollectionRow`, `checkPendingSubmission`, `forgetPendingSubmission`, `getCollectionRow`, `addCollectionRow`, `listCollectionRows`, `patchCollectionRow`, `deleteCollectionRow`, `setKitshnSdk` |
 | `kitshn-cms/hydrate` | `hydrateCms`, `connectPreviewReceiver`, `loadCmsStore`, `applyCmsToDom`, `saveCmsSections`, `sanitizeUrl`, `resolveStorage`, `readCmsCache`, `clearCmsCache` |
 | `kitshn-cms/drafts` | `slugifyDraftId`, `isValidDraftId`, `draftRowId`, `newDraftSectionKey`, `sanitizePreviewUrl`, `sanitizeOrigin`, `getActiveDraftId`, `draftUrl`, `rewriteUploadUrls`, `collectReferencedUploadIds`, `listDrafts`, `loadDraft`, `saveDraft`, `deleteDraft`, `publishDraft`, `listSubmissions`, `applySubmission`, `dismissSubmission` |
 | `kitshn-cms/fetch` | `fetchLiveCmsContent`, `createEmptyStore` |
@@ -162,7 +170,7 @@ Each value is `sectionId:path`. Paths use dots, `[n]` and `[key=value]`: `galler
 | `kitshn-cms/path` | `getByPath`, `setByPath`, `deleteByPath`, `cloneJson`, `deepMerge` |
 | `kitshn-cms/schema` | `validateSchema`, `validateValue`, `fieldAtPath`, `defaultItemFor`, `defaultsForFields` |
 | `kitshn-cms/state` | `editorReducer`, `createEditorStore`, `changesForSave`, `createBackup`, `parseBackup` |
-| `kitshn-cms/inbox` | `whatsappUrl`, `mailtoUrl`, `parseItems`, `filterRows` |
+| `kitshn-cms/inbox` | `whatsappUrl`, `mailtoUrl`, `parseItems`, `filterRows`, `foldText` |
 | `kitshn-cms` | Everything above except `kitshn-cms/fetch` |
 | `kitshn-cms/styles.css` | Scoped `.kcms-*` styles; brand them with `--cms-accent` and `--cms-accent-2` |
 
@@ -176,7 +184,7 @@ npm run check       # tsc over .d.ts files, then node --test
 npm run demo        # main demo on http://127.0.0.1:4321/examples/ + PR preview host on http://127.0.0.1:4322/
 ```
 
-In the demo, add `?anon` for an anonymous visitor, `?lang=he` for Hebrew RTL, `?authoritative=1` for authoritative SiteDO mode, `?draft=<slug>` for a draft preview, or open `/examples/admin/` for the full-page Studio.
+In the demo, add `?anon` for an anonymous visitor, `?lang=he` for Hebrew RTL, `?lang=ar` for Arabic RTL, `?authoritative=1` for authoritative mode, `?draft=<slug>` for a draft preview, or open `/examples/admin/` for the full-page Studio.
 
 ## License
 

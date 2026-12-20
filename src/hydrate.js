@@ -542,7 +542,7 @@ function cacheSaved(storage, changes, { manifest, manifestRevision, manifestVers
 // DOM
 
 const SELECTOR =
-  "[data-cms-text],[data-cms-paragraphs],[data-cms-image],[data-cms-href],[data-cms-gallery],[data-cms-show],[data-cms-list]";
+  "[data-cms-text],[data-cms-lines],[data-cms-paragraphs],[data-cms-image],[data-cms-bg],[data-cms-href],[data-cms-tel],[data-cms-mailto],[data-cms-gallery],[data-cms-show],[data-cms-list]";
 
 /** Splits `sectionId:path` into its parts. */
 export function parseRef(ref) {
@@ -616,6 +616,20 @@ function findTag(el, tag) {
 function patchImage(img, value, locale, locales, setDims = false) {
   const v = typeof value === "string" ? { src: value } : value;
   if (!isPlainObject(v)) return false;
+  const rawSrc = typeof v.src === "string" ? v.src.trim() : null;
+  if (rawSrc === "") {
+    if (img.hasAttribute("src")) img.removeAttribute("src");
+    if (img.hasAttribute("srcset")) img.removeAttribute("srcset");
+    if (img.hasAttribute("sizes")) img.removeAttribute("sizes");
+    const picture = img.parentElement;
+    if (picture && picture.tagName === "PICTURE")
+      for (const source of [...picture.querySelectorAll("source")]) source.remove();
+    if (v.alt !== undefined) {
+      const alt = localize(v.alt, locale, locales);
+      img.setAttribute("alt", typeof alt === "string" ? alt : "");
+    }
+    return true;
+  }
   const src = sanitizeUrl(v.src);
   if (!src) return false;
   if (img.getAttribute("src") !== src) {
@@ -637,6 +651,16 @@ function patchImage(img, value, locale, locales, setDims = false) {
   if (v.width && (setDims || img.hasAttribute("width"))) setAttr(img, "width", v.width);
   if (v.height && (setDims || img.hasAttribute("height"))) setAttr(img, "height", v.height);
   return true;
+}
+
+const paragraphTemplates = new WeakMap();
+
+function paragraphTemplate(el) {
+  if (paragraphTemplates.has(el)) return paragraphTemplates.get(el);
+  const first = [...el.children].find((c) => c.tagName === "P") ?? null;
+  const template = first ? first.cloneNode(false) : null;
+  paragraphTemplates.set(el, template);
+  return template;
 }
 
 const galleryTemplates = new WeakMap();
@@ -696,6 +720,8 @@ function renderGalleryItems(el, items, ctx) {
   el.replaceChildren(...nodes);
 }
 
+const SIMPLE_EMAIL_RE = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
+
 function patchElement(el, kind, value, ctx) {
   switch (kind) {
     case "text": {
@@ -704,14 +730,27 @@ function patchElement(el, kind, value, ctx) {
       if (el.textContent !== String(v)) el.textContent = String(v);
       return true;
     }
+    case "lines": {
+      const v = localize(value, ctx.locale, ctx.config.locales);
+      if (!isText(v)) return false;
+      const parts = String(v).split(/\r?\n/);
+      const doc = el.ownerDocument;
+      const nodes = [];
+      parts.forEach((line, idx) => {
+        if (idx > 0) nodes.push(doc.createElement("br"));
+        nodes.push(line);
+      });
+      el.replaceChildren(...nodes);
+      return true;
+    }
     case "paragraphs": {
       let v = localize(value, ctx.locale, ctx.config.locales);
       if (typeof v === "string") v = v.split(/\n\s*\n/);
       if (!Array.isArray(v)) return false;
       const texts = v.filter(isText).map(String);
       const current = [...el.children].filter((c) => c.tagName === "P").map((p) => p.textContent);
+      const template = paragraphTemplate(el);
       if (current.length === texts.length && current.every((t, i) => t === texts[i])) return true;
-      const template = [...el.children].find((c) => c.tagName === "P") ?? null;
       const doc = el.ownerDocument;
       el.replaceChildren(
         ...texts.map((text) => {
@@ -725,20 +764,67 @@ function patchElement(el, kind, value, ctx) {
     case "image": {
       const img = findTag(el, "IMG");
       if (!img || !patchImage(img, value, ctx.locale, ctx.config.locales)) return false;
-      const src = sanitizeUrl(typeof value === "string" ? value : value.src);
-      const link = el.hasAttribute("data-lightbox-item") ? el : img.parentElement;
+      const rawSrc = typeof value === "string" ? value.trim() : typeof value?.src === "string" ? value.src.trim() : "";
+      const src = rawSrc === "" ? "" : sanitizeUrl(rawSrc);
+      const link = el.hasAttribute("data-lightbox-item") ? el : (typeof img.closest === "function" ? img.closest("[data-lightbox-item]") : img.parentElement);
       if (link && link.hasAttribute("data-lightbox-item")) {
-        if (link.tagName === "A") link.setAttribute("href", src);
-        if (link.hasAttribute("data-lightbox-src")) link.setAttribute("data-lightbox-src", src);
+        if (link.tagName === "A") setAttr(link, "href", src);
+        if (link.hasAttribute("data-lightbox-src")) setAttr(link, "data-lightbox-src", src);
       }
+      return true;
+    }
+    case "bg": {
+      const raw = isPlainObject(value) && Object.hasOwn(value, "src") ? value.src : localize(value, ctx.locale, ctx.config.locales);
+      if (typeof raw !== "string") return false;
+      if (raw.trim() === "") {
+        if (el.style) el.style.backgroundImage = "";
+        else el.removeAttribute("style");
+        return true;
+      }
+      const src = sanitizeUrl(raw);
+      if (!src) return false;
+      const cssVal = `url("${src.replace(/["\\]/g, "\\$&")}")`;
+      if (el.style) el.style.backgroundImage = cssVal;
+      else el.setAttribute("style", `background-image:${cssVal}`);
       return true;
     }
     case "href": {
       const v = localize(value, ctx.locale, ctx.config.locales);
       const a = findTag(el, "A");
+      if (!a || typeof v !== "string") return false;
+      if (v.trim() === "") {
+        setAttr(a, "href", "");
+        return true;
+      }
       const href = sanitizeUrl(v, { allowMailTel: true });
-      if (!a || !href) return false;
+      if (!href) return false;
       setAttr(a, "href", href);
+      return true;
+    }
+    case "tel": {
+      const v = localize(value, ctx.locale, ctx.config.locales);
+      const a = findTag(el, "A");
+      if (!a || typeof v !== "string") return false;
+      if (v.trim() === "") {
+        setAttr(a, "href", "");
+        return true;
+      }
+      const cleaned = v.trim().replace(/[^\d+]/g, "");
+      if (!/\d/.test(cleaned)) return false;
+      setAttr(a, "href", `tel:${cleaned}`);
+      return true;
+    }
+    case "mailto": {
+      const v = localize(value, ctx.locale, ctx.config.locales);
+      const a = findTag(el, "A");
+      if (!a || typeof v !== "string") return false;
+      if (v.trim() === "") {
+        setAttr(a, "href", "");
+        return true;
+      }
+      const addr = v.trim();
+      if (!SIMPLE_EMAIL_RE.test(addr)) return false;
+      setAttr(a, "href", `mailto:${addr}`);
       return true;
     }
     case "show": {
@@ -765,7 +851,7 @@ function patchElement(el, kind, value, ctx) {
   }
 }
 
-const KINDS = ["text", "paragraphs", "image", "href", "gallery", "show", "list"];
+const KINDS = ["text", "lines", "paragraphs", "image", "bg", "href", "tel", "mailto", "gallery", "show", "list"];
 
 /**
  * Patches every data-cms-* element under root from the store, then calls `config.onHydrate(store, ctx)`.
@@ -779,9 +865,12 @@ export function applyCmsToDom(store, config = {}, root = typeof document === "un
     for (const kind of KINDS) {
       const ref = el.getAttribute(`data-cms-${kind}`);
       if (ref === null) continue;
-      if (only && !only.includes(parseRef(ref).sectionId)) continue;
+      const { sectionId } = parseRef(ref);
+      if (only && !only.includes(sectionId)) continue;
       const value = resolveRef(store, ref);
-      if (value === undefined || value === null) continue;
+      if (value === undefined || value === null) {
+        if (kind !== "show" || !store || !Object.hasOwn(store, sectionId)) continue;
+      }
       const ctx = { store, config, root, ref, locale: pageLocale(el, config), reason };
       try {
         if (patchElement(el, kind, value, ctx)) patched++;
@@ -805,25 +894,41 @@ function emit(name, detail) {
   document.dispatchEvent(new CustomEvent(name, { detail }));
 }
 
+const PREVIEW_EDITABLE =
+  "[data-cms-text],[data-cms-lines],[data-cms-paragraphs],[data-cms-image],[data-cms-bg],[data-cms-gallery],[data-cms-href],[data-cms-tel],[data-cms-mailto],[data-cms-list]";
+const PREVIEW_KIND_ORDER = ["list", "gallery", "image", "bg", "paragraphs", "lines", "text", "href", "tel", "mailto"];
+
+function humanizeSegment(path) {
+  const cleaned = String(path ?? "").replace(/\[[^\]]*\]/g, "");
+  const last = cleaned.split(".").filter(Boolean).pop() ?? "";
+  const text = last.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").trim().toLowerCase();
+  return text ? text[0].toUpperCase() + text.slice(1) : "";
+}
+
 /**
  * Connects a preview iframe receiver to a trusted parent editor via `postMessage`.
- * Strictly validates BOTH `event.origin` (against `config.trustedPreviewOrigins`, never `"*"`) AND
- * `event.source === window.parent`. Rewrites relative `/_kitshn/uploads/...` URLs using `baseOrigin` before calling
- * `runtime.apply(merged, "preview")`. Returns an unsubscribe function.
+ * Strictly validates BOTH `event.origin` (against `config.trustedPreviewOrigins` and own `location.origin`, never `"*"`)
+ * AND `event.source === window.parent`. Rewrites relative `/_kitshn/uploads/...` URLs using `baseOrigin` before calling
+ * `runtime.apply(merged, "preview")`. Also supports cross-origin inline editing (`kcms:preview-inline` -> `kcms:preview-pick`)
+ * without exposing credentials to the preview host. Returns an unsubscribe function.
  */
 export function connectPreviewReceiver(runtime, opts = {}) {
   const config = runtime?.config ?? {};
   const rawOrigins = Array.isArray(config.trustedPreviewOrigins) ? config.trustedPreviewOrigins : [];
+  const win = opts.window ?? (typeof window !== "undefined" ? window : null);
+  const doc = opts.document ?? (typeof document !== "undefined" ? document : null);
+  if (!win || !win.parent || win.parent === win || typeof win.addEventListener !== "function") {
+    return () => {};
+  }
+
   const trusted = new Set();
   for (const item of rawOrigins) {
     const safe = sanitizeOrigin(item);
     if (safe) trusted.add(safe);
   }
-  const win = opts.window ?? (typeof window !== "undefined" ? window : null);
-  const doc = opts.document ?? (typeof document !== "undefined" ? document : null);
-  if (!trusted.size || !win || !win.parent || win.parent === win || typeof win.addEventListener !== "function") {
-    return () => {};
-  }
+  const ownOrigin = opts.allowSameOrigin === false ? null : sanitizeOrigin(win.location?.origin);
+  if (ownOrigin) trusted.add(ownOrigin);
+  if (!trusted.size) return () => {};
 
   let schemaVersion = 1;
   try {
@@ -832,17 +937,185 @@ export function connectPreviewReceiver(runtime, opts = {}) {
     schemaVersion = 1;
   }
 
+  let inlineOn = false;
+  let parentOrigin = null;
+  let badge = null;
+  let inlineStyle = null;
+  let pickedEl = null;
+  const addedTabindex = [];
+
+  const clearPicked = () => {
+    if (pickedEl && pickedEl.classList) pickedEl.classList.remove("kcms-editing-target");
+    pickedEl = null;
+  };
+  const hideBadge = () => {
+    if (badge) {
+      badge.hidden = true;
+      if (badge.style) badge.style.display = "none";
+    }
+  };
+  const findEditable = (node) => (node && typeof node.closest === "function" ? node.closest(PREVIEW_EDITABLE) : null);
+
+  const labelForElement = (el, ref) => {
+    const { sectionId, path } = parseRef(ref);
+    const sec = (config.sections ?? []).find((s) => s.id === sectionId);
+    const loc = pageLocale(el, config) || "en";
+    const secLbl = sec?.label ? (typeof sec.label === "string" ? sec.label : (sec.label[loc] ?? sec.label.en ?? Object.values(sec.label)[0])) : "";
+    return humanizeSegment(path) || secLbl || humanizeSegment(sectionId) || sectionId;
+  };
+
+  const onOver = (e) => {
+    if (!inlineOn || pickedEl || !doc?.body) return;
+    const el = findEditable(e.target);
+    if (!el) return hideBadge();
+    const kind = PREVIEW_KIND_ORDER.find((k) => el.hasAttribute(`data-cms-${k}`));
+    if (!kind) return hideBadge();
+    const ref = el.getAttribute(`data-cms-${kind}`);
+    if (!badge) {
+      badge = doc.createElement("span");
+      badge.className = "kcms-edit-badge kcms-preview-edit-badge";
+      badge.setAttribute("aria-hidden", "true");
+      doc.body.appendChild(badge);
+    }
+    badge.textContent = labelForElement(el, ref);
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      const vw = win.innerWidth || 1024;
+      const rtl = (doc.documentElement.getAttribute("dir") || "").toLowerCase() === "rtl";
+      badge.hidden = false;
+      if (badge.style) badge.style.display = "";
+      const bw = badge.offsetWidth || 120;
+      const left = rtl ? rect.right - bw : rect.left;
+      badge.style.top = `${Math.round(Math.max(rect.top - 4, 24))}px`;
+      badge.style.left = `${Math.round(Math.min(Math.max(left, 8), Math.max(8, vw - bw - 8)))}px`;
+    }
+  };
+
+  const pickElement = (el) => {
+    if (!parentOrigin) return;
+    const refs = PREVIEW_KIND_ORDER.filter((k) => el.hasAttribute(`data-cms-${k}`)).map((kind) => ({
+      kind,
+      ref: el.getAttribute(`data-cms-${kind}`),
+    }));
+    if (!refs.length) return;
+    clearPicked();
+    if (el.classList) el.classList.add("kcms-editing-target");
+    pickedEl = el;
+    hideBadge();
+    const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+    const rect = r
+      ? { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height }
+      : { top: 60, left: 20, right: 220, bottom: 100, width: 200, height: 40 };
+    const locale = pageLocale(el, config) || "";
+    try {
+      win.parent.postMessage(
+        {
+          type: "kcms:preview-pick",
+          ref: refs[0].ref,
+          kind: refs[0].kind,
+          refs,
+          rect,
+          locale,
+        },
+        parentOrigin,
+      );
+    } catch {
+      // Ignore unreachable parent.
+    }
+  };
+
+  const onClick = (e) => {
+    if (!inlineOn) return;
+    const el = findEditable(e.target);
+    if (!el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    pickElement(el);
+  };
+
+  const onKey = (e) => {
+    if (!inlineOn) return;
+    if ((e.key === "Enter" || e.key === " ") && e.target && typeof e.target.matches === "function" && e.target.matches(PREVIEW_EDITABLE)) {
+      e.preventDefault();
+      e.stopPropagation();
+      pickElement(e.target);
+    }
+  };
+
+  function setInlineMode(enabled) {
+    const next = Boolean(enabled);
+    if (next === inlineOn || !doc) return;
+    inlineOn = next;
+    if (inlineOn) {
+      doc.documentElement.setAttribute("data-cms-editing", "true");
+      if (!inlineStyle && doc.head && typeof doc.createElement === "function") {
+        inlineStyle = doc.createElement("style");
+        inlineStyle.setAttribute("data-kcms-preview-inline-style", "");
+        inlineStyle.textContent =
+          `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}){outline:1.5px dashed rgba(47,111,94,.6);outline-offset:3px;cursor:pointer;}` +
+          `html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):hover,html[data-cms-editing="true"] :is(${PREVIEW_EDITABLE}):focus-visible{outline:2px solid #2f6f5e;outline-offset:3px;}` +
+          `html[data-cms-editing="true"] .kcms-editing-target{outline:2.5px solid #c8794a !important;outline-offset:4px;}` +
+          `.kcms-preview-edit-badge{position:fixed;z-index:2147483000;display:inline-flex;align-items:center;padding:3px 7px;border-radius:6px;background:#2f6f5e;color:#fff;font:600 11px/1.15 system-ui,sans-serif;pointer-events:none;box-shadow:0 4px 12px rgba(28,31,30,.24);transform:translateY(-100%);}` +
+          `.kcms-preview-edit-badge[hidden]{display:none !important;}`;
+        doc.head.appendChild(inlineStyle);
+      }
+      for (const el of doc.querySelectorAll(PREVIEW_EDITABLE)) {
+        if (el.hasAttribute("tabindex")) continue;
+        el.setAttribute("tabindex", "0");
+        addedTabindex.push(el);
+      }
+      if (typeof doc.addEventListener === "function") {
+        doc.addEventListener("click", onClick, true);
+        doc.addEventListener("keydown", onKey, true);
+        doc.addEventListener("mouseover", onOver);
+        doc.addEventListener("focusin", onOver);
+      }
+      win.addEventListener("scroll", hideBadge, { passive: true, capture: true });
+    } else {
+      clearPicked();
+      hideBadge();
+      if (badge) {
+        badge.remove();
+        badge = null;
+      }
+      if (inlineStyle) {
+        inlineStyle.remove();
+        inlineStyle = null;
+      }
+      doc.documentElement.removeAttribute("data-cms-editing");
+      for (const el of addedTabindex.splice(0)) el.removeAttribute("tabindex");
+      if (typeof doc.removeEventListener === "function") {
+        doc.removeEventListener("click", onClick, true);
+        doc.removeEventListener("keydown", onKey, true);
+        doc.removeEventListener("mouseover", onOver);
+        doc.removeEventListener("focusin", onOver);
+      }
+      win.removeEventListener("scroll", hideBadge, { capture: true });
+    }
+  }
+
   const onMessage = (event) => {
     if (!event || typeof event.origin !== "string" || !trusted.has(event.origin)) return;
     if (event.source !== win.parent) return;
     const msg = event.data;
-    if (!isPlainObject(msg) || msg.type !== "kcms:preview-apply" || !isPlainObject(msg.data)) return;
-    const safeBase = typeof msg.baseOrigin === "string" ? sanitizeOrigin(msg.baseOrigin) : null;
-    const incoming = safeBase ? rewriteUploadUrls(msg.data, safeBase) : msg.data;
-    const merged = mergeStore(config.defaults ?? {}, incoming);
-    runtime.previewEmbedded = true;
-    runtime.apply(merged, "preview");
-    emit("kcms:hydrated", { store: merged, reason: "preview", draftId: typeof msg.draftId === "string" ? msg.draftId : null });
+    if (!isPlainObject(msg)) return;
+    parentOrigin = event.origin;
+    if (msg.type === "kcms:preview-apply" && isPlainObject(msg.data)) {
+      const safeBase = typeof msg.baseOrigin === "string" ? sanitizeOrigin(msg.baseOrigin) : null;
+      const incoming = safeBase ? rewriteUploadUrls(msg.data, safeBase) : msg.data;
+      const merged = mergeStore(config.defaults ?? {}, incoming);
+      runtime.previewEmbedded = true;
+      runtime.apply(merged, "preview");
+      emit("kcms:hydrated", { store: merged, reason: "preview", draftId: typeof msg.draftId === "string" ? msg.draftId : null });
+      return;
+    }
+    if (msg.type === "kcms:preview-inline") {
+      setInlineMode(Boolean(msg.enabled));
+      return;
+    }
+    if (msg.type === "kcms:preview-inline-clear") {
+      clearPicked();
+    }
   };
 
   win.addEventListener("message", onMessage);
@@ -866,6 +1139,7 @@ export function connectPreviewReceiver(runtime, opts = {}) {
   }
 
   return () => {
+    setInlineMode(false);
     win.removeEventListener("message", onMessage);
   };
 }
@@ -1029,7 +1303,7 @@ export async function hydrateCms(config = {}) {
   if (result.available && result.errors.length === 0) for (const id of painted) if (!Object.hasOwn(result.overrides, id)) changedSet.add(id);
   const changed = [...changedSet];
   if (changed.length) applyCmsToDom(runtime.store, config, root, "load", changed);
-  if (Array.isArray(config.trustedPreviewOrigins) && config.trustedPreviewOrigins.length > 0) {
+  if (typeof window !== "undefined" && window.parent && window.parent !== window) {
     stopPreview = connectPreviewReceiver(runtime);
   }
   if (config.live === true && result.available && !config.previewMode) {

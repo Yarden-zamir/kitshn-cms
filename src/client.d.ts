@@ -223,8 +223,14 @@ export declare function isHeicFile(file: (Blob & { readonly name?: string }) | n
  * cannot. Rejects with CmsError `unsupported_image` when a non-web format cannot be converted.
  */
 export declare function prepareImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<PreparedImage>;
+export interface ListUploadsResult {
+  readonly supported: boolean;
+  readonly uploads: UploadedImage[];
+}
+
 export declare function uploadImage(file: Blob & { name?: string }, opts?: UploadImageOptions): Promise<UploadedImage>;
 export declare function listUploads(): Promise<UploadedImage[]>;
+export declare function listUploadsDetailed(): Promise<ListUploadsResult>;
 export declare function deleteUpload(id: string): Promise<void>;
 export declare const PENDING_SUBMISSION_PREFIX: "kitshn-cms:pending:";
 export declare function submitCollectionRow(

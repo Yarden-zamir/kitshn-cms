@@ -64,7 +64,9 @@ PR preview deployments run on separate isolated hosts with no production `SiteDO
 
 - Neither side ever passes `"*"` to `postMessage` or trusts `"*"` in `trustedPreviewOrigins`.
 - `sanitizePreviewUrl` and `sanitizeOrigin` accept only `https://` or local `http://127.0.0.1` / `http://localhost`.
-- If a PR preview host is opened standalone outside an iframe, `initCmsEditor` skips touching `SiteDO` and renders a non-intrusive banner linking to `productionAdminUrl`.
+- Opening `/?draft=<slug>` for a draft with a valid `code.previewUrl` automatically mounts the redesign preview in a full-viewport iframe (for both owners and anonymous visitors) and streams live content via `kcms:preview-apply`. Owners can also enable **Edit Page** inline editing (`kcms:preview-inline` → `kcms:preview-pick`), editing in a parent-window popover while keystrokes stream back to the preview iframe with zero credentials exposed.
+- Same-origin Live Preview frames receive `kcms_preview=1` and accept `kcms:preview-apply` from their own `location.origin`, while `initCmsEditor` suppresses toolbar/banner/pill inside embedded Studio previews so recursive Studio-in-Studio cannot occur.
+- If a PR preview host is opened standalone outside an iframe, `initCmsEditor` and `mountCmsStudio` skip touching `SiteDO` and show a banner/gate linking to `productionAdminUrl`.
 
 ## Build-time fetch (`kitshn-cms/fetch`)
 
@@ -75,8 +77,8 @@ PR preview deployments run on separate isolated hosts with no production `SiteDO
 ## Media lifecycle
 
 - Uploads go through `uploadImage` (resize to `<= 1600 px`, WebP/JPEG conversion, lazy HEIC conversion via `libheif-js`) to `/_kitshn/uploads/<id>`.
-- `listUploads()` queries `sdk.uploads.list()` (falling back to `GET /_kitshn/uploads`, returning `[]` when unavailable).
-- Settings **Clean unused uploads** scans `listUploads()` against `collectReferencedUploadIds([live.store, live.overrides, ...allDrafts, currentSession])` and deletes only confirmed unreferenced uploads.
+- `listUploadsDetailed()` distinguishes unsupported upload listing (`{ supported: false, uploads: [] }` on 404/405) from an empty list (`{ supported: true, uploads: [] }`); `listUploads()` stays backwards compatible returning `UploadedImage[]`.
+- Settings **Clean unused uploads** scans `listUploadsDetailed()` against `collectReferencedUploadIds([live.store, live.overrides, ...allDrafts, ...allSubmissions, currentSession])`, aborting safely if live reads or any draft/submission load fails before deleting unreferenced uploads.
 
 ## Package exports
 

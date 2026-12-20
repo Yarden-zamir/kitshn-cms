@@ -1,6 +1,7 @@
 // Content schemas: field types, defaults, validation and lookups from a data path back to its field.
 
 import { getByPath, isPlainObject, parsePath } from "./path.js";
+import { parseYouTubeId } from "./widgets.js";
 
 export const FIELD_TYPES = Object.freeze([
   "text",
@@ -9,6 +10,9 @@ export const FIELD_TYPES = Object.freeze([
   "number",
   "boolean",
   "url",
+  "email",
+  "phone",
+  "youtube",
   "select",
   "image",
   "gallery",
@@ -20,11 +24,25 @@ export const FIELD_TYPES = Object.freeze([
 const CONTAINERS = new Set(["object", "bilingual", "list"]);
 export const DEFAULT_LOCALES = Object.freeze(["en", "he"]);
 
-/** Picks the text for a locale from a plain string or `{ en, he }`. */
+const nonEmpty = (v) => (typeof v === "string" && v.trim() ? v : undefined);
+
+/** Picks the text for a locale from a plain string or `{ en, he, ar }`. */
 export function labelOf(label, locale = "en") {
   if (label === undefined || label === null) return "";
   if (typeof label === "string") return label;
-  if (typeof label === "object") return label[locale] ?? label.en ?? Object.values(label)[0] ?? "";
+  if (typeof label === "object") {
+    return (
+      nonEmpty(label[locale]) ??
+      nonEmpty(label.en) ??
+      nonEmpty(label.he) ??
+      nonEmpty(label.ar) ??
+      Object.values(label).find((v) => typeof v === "string" && v.trim()) ??
+      label[locale] ??
+      label.en ??
+      Object.values(label)[0] ??
+      ""
+    );
+  }
   return String(label);
 }
 
@@ -85,22 +103,37 @@ export function defaultsForFields(fields, config) {
   return out;
 }
 
-/** A new item for a list field: `defaultItem` when given, else the defaults of its fields. */
+/** A new item for a list field: `defaultItem` when given, else `of` default or defaults of its fields. */
 export function defaultItemFor(field, config) {
   if (field.defaultItem !== undefined) {
     const item = typeof field.defaultItem === "function" ? field.defaultItem() : field.defaultItem;
     return JSON.parse(JSON.stringify(item));
   }
+  if (field.of && !field.fields) return defaultForField(field.of, config);
   return defaultsForFields(field.fields ?? [], config);
 }
 
-/** The text shown for one item of a list field. */
+/** The text shown for one item of a list field. Falls back across sibling locales before raw slug/id. */
 export function itemLabel(field, item, index, locale = "en") {
   const fallback = `#${index + 1}`;
   if (typeof field.itemLabel === "function") return String(field.itemLabel(item, index, locale) || fallback);
+  if (typeof item === "string" && item.trim()) return item.trim();
+  if (typeof item === "number") return String(item);
+  const fallbacks = [...new Set([locale, "en", "he", "ar"])];
   const candidates = [];
-  if (typeof field.itemLabel === "string") candidates.push(field.itemLabel.replaceAll("{locale}", locale));
-  candidates.push(`${locale}.title`, "title", `${locale}.name`, "name", "label", "question", `${locale}.question`, "slug", "id");
+  if (typeof field.itemLabel === "string") {
+    if (field.itemLabel.includes("{locale}")) {
+      for (const loc of fallbacks) candidates.push(field.itemLabel.replaceAll("{locale}", loc));
+    } else {
+      candidates.push(field.itemLabel);
+    }
+  }
+  for (const loc of fallbacks) candidates.push(`${loc}.title`);
+  candidates.push("title");
+  for (const loc of fallbacks) candidates.push(`${loc}.name`);
+  candidates.push("name", "label");
+  for (const loc of fallbacks) candidates.push(`${loc}.question`);
+  candidates.push("question", "slug", "id");
   for (const path of candidates) {
     let value;
     try {
@@ -162,7 +195,16 @@ function checkFields(fields, where, problems) {
     if (field.type === "select" && !(Array.isArray(field.options) && field.options.length))
       problems.push(`${at}: select needs options`);
     if (field.type === "object") checkFields(field.fields, at, problems);
-    if (field.type === "list") checkFields(field.fields, at, problems);
+    if (field.type === "list") {
+      if (field.of && !field.fields) {
+        if (!FIELD_TYPES.includes(field.of.type) || CONTAINERS.has(field.of.type))
+          problems.push(`${at}: "of" must be a simple field type`);
+        else if (field.of.type === "select" && !(Array.isArray(field.of.options) && field.of.options.length))
+          problems.push(`${at}: select needs options`);
+      } else {
+        checkFields(field.fields, at, problems);
+      }
+    }
     if (field.type === "bilingual") {
       if (field.fields) checkFields(field.fields, at, problems);
       else if (field.of && (!FIELD_TYPES.includes(field.of.type) || CONTAINERS.has(field.of.type)))
@@ -171,7 +213,22 @@ function checkFields(fields, where, problems) {
   });
 }
 
-const URL_RE = /^(https?:\/\/|mailto:|tel:|\/|#|\.\.?\/)/i;
+const URL_CONTROLS = /[\u0000-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2028\u2029\u2060\uFEFF]/;
+const EMAIL_RE = /^[^\s@<>()[\]\\,;:"]+@[^\s@<>()[\]\\,;:"]+\.[^\s@<>()[\]\\,;:"]+$/;
+const PHONE_RE = /^[\d\s+().\-/*#]+$/;
+
+function isValidUrlValue(raw) {
+  if (typeof raw !== "string") return false;
+  const url = raw.trim();
+  if (!url || URL_CONTROLS.test(url) || url.includes("\\")) return false;
+  if (url.startsWith("#")) return true;
+  if (url.startsWith("/")) return !url.startsWith("//");
+  if (url.startsWith("./") || url.startsWith("../")) return true;
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1].toLowerCase();
+  if (scheme === "https" || scheme === "http") return /^https?:\/\/[^/?#@\s]/i.test(url);
+  if (scheme === "mailto" || scheme === "tel") return url.length > scheme.length + 1;
+  return false;
+}
 
 /** Validates a value against its field. Returns `{ path, message }` problems (message keys are stable codes). */
 export function validateValue(field, value, path = field.key ?? "", config) {
@@ -186,7 +243,17 @@ export function validateValue(field, value, path = field.key ?? "", config) {
       else if (field.maxLength && value.length > field.maxLength) out.push({ path, message: "too-long" });
       break;
     case "url":
-      if (typeof value !== "string" || !URL_RE.test(value.trim())) out.push({ path, message: "invalid-url" });
+      if (!isValidUrlValue(value)) out.push({ path, message: "invalid-url" });
+      break;
+    case "email":
+      if (typeof value !== "string" || !EMAIL_RE.test(value.trim())) out.push({ path, message: "invalid-email" });
+      break;
+    case "phone":
+      if (typeof value !== "string" || (value.replace(/\D+/g, "").length < 3) || !PHONE_RE.test(value.trim()))
+        out.push({ path, message: "invalid-phone" });
+      break;
+    case "youtube":
+      if (typeof value !== "string" || !parseYouTubeId(value)) out.push({ path, message: "invalid-youtube" });
       break;
     case "number":
       if (typeof value !== "number" || !Number.isFinite(value)) out.push({ path, message: "expected-number" });
@@ -230,6 +297,8 @@ export function validateValue(field, value, path = field.key ?? "", config) {
       break;
     case "list":
       if (!Array.isArray(value)) out.push({ path, message: "expected-list" });
+      else if (field.of && !field.fields)
+        value.forEach((item, i) => out.push(...validateValue(field.of, item, `${path}[${i}]`, config)));
       else value.forEach((item, i) => out.push(...validateFields(field.fields ?? [], item ?? {}, `${path}[${i}]`, config)));
       break;
   }
@@ -276,6 +345,7 @@ function resolveField(field, segs, config) {
       return resolveIn(field.fields, segs, config);
     case "list":
       if (typeof head === "string" && !/^\d+$/.test(head)) return null;
+      if (field.of && !field.fields) return rest.length === 0 ? { ...field.of, key: String(head), label: field.label } : null;
       return rest.length === 0 ? { ...field, type: "object", key: undefined, fields: field.fields } : resolveIn(field.fields, rest, config);
     case "bilingual": {
       if (typeof head !== "string" || !localesOf(field, config).includes(head)) return null;

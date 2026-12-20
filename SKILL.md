@@ -143,6 +143,7 @@ When building a PR that changes site layout/CSS/templates without changing produ
 3. Attach the PR preview URL to a draft's `code` field (`{ branch, pullRequest, previewUrl }`) via `site.rows_mutate` (`action: "patch"`, `id: "draft-<slug>"`, `ifVersion: "<revision>"`) or the Studio **Draft details** modal.
 4. Verify in a real browser that:
    - Opening the PR preview URL standalone shows the quiet preview banner linking to `productionAdminUrl` and does not touch `SiteDO`.
+   - Opening `<siteOrigin>/?draft=<slug>` automatically mounts the linked PR preview iframe, streams the draft content live, and lets the owner edit inline or in Studio.
    - Opening **Live Redesign Preview** in the production Studio updates text and uploaded photos live inside the cross-origin iframe with zero console errors.
 
 ## 5. Verification before reporting done

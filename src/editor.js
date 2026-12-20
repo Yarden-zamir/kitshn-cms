@@ -1,5 +1,6 @@
 // The owner editor: footer login slot, owner toolbar, inline page editing, the schema-driven Content Studio and the
-// owner inbox. Anonymous visitors only get the quiet login button; everything else loads for `control` callers.
+// owner inbox. Anonymous visitors only get the quiet login button (and draft preview chrome on ?draft=<slug>);
+// everything else loads for `control` callers.
 
 import {
   CmsError,
@@ -7,13 +8,13 @@ import {
   deleteUpload,
   getMe,
   listCollectionRows,
-  listUploads,
+  listUploadsDetailed,
   login,
   logout,
   patchCollectionRow,
   uploadImage,
 } from "./client.js";
-import { btn, confirmDialog, downloadJson, h, modalDialog, pickFiles, toast, uiIcon } from "./dom.js";
+import { btn, confirmDialog, downloadJson, h, modalDialog, pickFiles, toast, trapTab, uiIcon } from "./dom.js";
 import {
   applySubmission,
   collectReferencedUploadIds,
@@ -32,7 +33,7 @@ import {
   saveDraft,
   slugifyDraftId,
 } from "./drafts.js";
-import { localeDir, localeName, renderField, renderFields } from "./fields.js";
+import { localeDir, renderField, renderFields } from "./fields.js";
 import { applyCmsToDom, clearCmsCache, loadCmsStore, mergeStore, parseRef, sanitizeUrl, saveCmsSections } from "./hydrate.js";
 import { dirOf, resolveLocale, translator } from "./i18n.js";
 import {
@@ -48,8 +49,8 @@ import {
   statusesOf,
   whatsappUrl,
 } from "./inbox.js";
-import { getByPath, isPlainObject, joinPath, parsePath } from "./path.js";
-import { DEFAULT_LOCALES, fieldAtPath, humanize, labelOf, validateSchema } from "./schema.js";
+import { cloneJson, deepEqual, getByPath, isPlainObject, joinPath, parsePath } from "./path.js";
+import { DEFAULT_LOCALES, fieldAtPath, humanize, labelOf, validateSchema, validateSection } from "./schema.js";
 import {
   canRedo,
   canUndo,
@@ -62,12 +63,87 @@ import {
   parseBackup,
 } from "./state.js";
 
-const EDITABLE = "[data-cms-text],[data-cms-paragraphs],[data-cms-image],[data-cms-gallery],[data-cms-href]";
-const KIND_ORDER = ["gallery", "image", "paragraphs", "text", "href"];
+const EDITABLE =
+  "[data-cms-text],[data-cms-lines],[data-cms-paragraphs],[data-cms-image],[data-cms-bg],[data-cms-gallery],[data-cms-href],[data-cms-tel],[data-cms-mailto],[data-cms-list]";
+const KIND_ORDER = ["list", "gallery", "image", "bg", "paragraphs", "lines", "text", "href", "tel", "mailto"];
+const STUDIO_FOCUS_KINDS = new Set(["list", "gallery", "image", "bg"]);
 /** Actions after which the Studio redraws its pane; field edits redraw only themselves. */
 const STRUCTURAL = new Set(["undo", "redo", "discard", "load", "import", "reset-section", "replace-section"]);
 
 const raf = (fn) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(fn) : setTimeout(fn, 16));
+const cancelRaf = (id) => (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame(id) : clearTimeout(id));
+
+let modalSeq = 0;
+const modalUid = (prefix = "kcms-m") => `${prefix}-${++modalSeq}`;
+
+function intlLocale(locale) {
+  if (locale === "he") return "he-IL";
+  if (locale === "ar") return "ar";
+  return locale && locale !== "en" ? locale : "en-GB";
+}
+
+function isEmbeddedStudioPreview() {
+  if (typeof window === "undefined" || !window.parent || window.parent === window) return false;
+  try {
+    const params = new URLSearchParams(window.location?.search ?? "");
+    if (params.get("kcms_preview") === "1") return true;
+  } catch {
+    // Ignore malformed search string.
+  }
+  try {
+    if (window.parent.__kitshnCmsStudio) return true;
+  } catch {
+    // Cross-origin parent throws SecurityError; not a same-origin Studio frame.
+  }
+  return false;
+}
+
+function resolveDraftPreviewSrc(previewUrl, siteUrl) {
+  const safe = sanitizePreviewUrl(previewUrl);
+  if (!safe) return null;
+  if (typeof location === "undefined") return safe;
+  try {
+    const target = new URL(safe);
+    if (target.pathname !== "/" && target.pathname !== "") return target.href;
+    let curPath = location.pathname || "/";
+    if (siteUrl) {
+      const sitePath = new URL(siteUrl, location.href).pathname;
+      if (sitePath !== "/" && curPath.startsWith(sitePath)) {
+        curPath = "/" + curPath.slice(sitePath.length).replace(/^\/+/, "");
+      }
+    }
+    if (curPath && curPath !== "/" && curPath !== "/index.html" && !curPath.startsWith("//") && !curPath.includes("\\")) {
+      target.pathname = curPath;
+      return sanitizePreviewUrl(target.href) ?? safe;
+    }
+    return target.href;
+  } catch {
+    return safe;
+  }
+}
+
+function withPreviewQuery(href) {
+  try {
+    const url = new URL(href, typeof location !== "undefined" ? location.href : "https://kitshn-cms.local");
+    url.searchParams.set("kcms_preview", "1");
+    return url.href;
+  } catch {
+    return href;
+  }
+}
+
+function collectValidationProblems(config, storeData, sectionIds) {
+  const sections = config?.sections ?? [];
+  const problems = [];
+  for (const secId of sectionIds) {
+    const section = sections.find((s) => s.id === secId);
+    if (!section) continue;
+    for (const p of validateSection(section, storeData?.[secId] ?? {}, config)) {
+      problems.push({ sectionId: secId, ...p });
+    }
+  }
+  return problems;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Session: the draft, its published revisions and publishing
@@ -83,7 +159,16 @@ function publishedIn(meta, sectionId) {
 export function createCmsSession(config = {}) {
   const t = translator(resolveLocale(config.locale), config.strings);
   const listeners = new Set();
-  const status = { loading: false, loaded: false, saving: false, conflict: false, error: null, remoteChanged: false, lastSavedAt: null };
+  const status = {
+    loading: false,
+    loaded: false,
+    saving: false,
+    savingKind: null,
+    conflict: false,
+    error: null,
+    remoteChanged: false,
+    lastSavedAt: null,
+  };
   let draftsCfg = { enabled: false, param: "draft", schemaVersion: 1 };
   try {
     draftsCfg = resolveDraftsConfig(config);
@@ -99,6 +184,7 @@ export function createCmsSession(config = {}) {
   let draft = null;
   let draftNotFound = false;
   let drafts = [];
+  let draftsError = null;
   let submissions = [];
   const root = config.root ?? (typeof document === "undefined" ? null : document);
   const runtime = () => globalThis.__kitshnCms;
@@ -113,10 +199,23 @@ export function createCmsSession(config = {}) {
     }
   };
 
+  function syncRuntime(currentStore) {
+    const rt = runtime();
+    if (!rt || rt.config !== config) return;
+    rt.draftId = draftId;
+    rt.draft = draft;
+    rt.draftRevision = draft?.revision ?? null;
+    rt.draftNotFound = draftNotFound;
+    if (meta) rt.result = meta;
+    if (currentStore !== undefined) rt.store = currentStore;
+    if (store) rt.editing = isDirty(store.getState());
+  }
+
   function preview() {
     if (frame) return;
     frame = raf(() => {
       frame = 0;
+      if (!store) return;
       const state = store.getState();
       const rt = runtime();
       if (rt && rt.config === config) {
@@ -157,6 +256,8 @@ export function createCmsSession(config = {}) {
           emit(action);
         });
       } else store.dispatch({ type: "load", base, defaults: config.defaults ?? {} });
+      syncRuntime(store.getState().current);
+      preview();
       Object.assign(status, { loaded: true, conflict: false, remoteChanged: false, error: null });
     } finally {
       status.loading = false;
@@ -164,18 +265,21 @@ export function createCmsSession(config = {}) {
     }
   }
 
+  const onRemoteChange = (e) => {
+    if (status.saving) remoteDuringSave = e.detail?.entry ?? {};
+    else if (store && isDirty(store.getState())) {
+      status.remoteChanged = true;
+      emit({ type: "status" });
+    }
+  };
+  const onHydrated = (e) => {
+    // Someone published while this tab had no draft: follow along.
+    if (e.detail?.reason === "live" && store && !isDirty(store.getState()) && !status.saving) session.reload().catch(() => {});
+  };
+
   if (typeof document !== "undefined") {
-    document.addEventListener("kcms:remote-change", (e) => {
-      if (status.saving) remoteDuringSave = e.detail?.entry ?? {};
-      else if (store && isDirty(store.getState())) {
-        status.remoteChanged = true;
-        emit({ type: "status" });
-      }
-    });
-    document.addEventListener("kcms:hydrated", (e) => {
-      // Someone published while this tab had no draft: follow along.
-      if (e.detail?.reason === "live" && store && !isDirty(store.getState()) && !status.saving) session.reload().catch(() => {});
-    });
+    document.addEventListener("kcms:remote-change", onRemoteChange);
+    document.addEventListener("kcms:hydrated", onHydrated);
   }
 
   const session = {
@@ -203,14 +307,18 @@ export function createCmsSession(config = {}) {
     get drafts() {
       return drafts;
     },
+    get draftsError() {
+      return draftsError;
+    },
     get submissions() {
       return submissions;
     },
     ensureLoaded() {
-      if (!loading) loading = load().catch((error) => {
-        loading = null;
-        throw error;
-      });
+      if (!loading)
+        loading = load().catch((error) => {
+          loading = null;
+          throw error;
+        });
       return loading;
     },
     reload() {
@@ -222,19 +330,47 @@ export function createCmsSession(config = {}) {
     },
     async refreshDrafts() {
       if (!draftsCfg.enabled) return;
-      try {
-        const [nextDrafts, nextSubs] = await Promise.all([listDrafts(config), listSubmissions(config)]);
-        drafts = nextDrafts;
-        submissions = nextSubs;
-        emit({ type: "status" });
-      } catch {
-        // Non-fatal: collections may not be configured on legacy sites.
+      const [draftsRes, subsRes] = await Promise.allSettled([listDrafts(config), listSubmissions(config)]);
+      if (draftsRes.status === "fulfilled") {
+        drafts = draftsRes.value;
+        draftsError = null;
+      } else {
+        const err = draftsRes.reason;
+        draftsError = err instanceof Error ? err.message : String(err);
       }
+      if (subsRes.status === "fulfilled") {
+        submissions = subsRes.value;
+      }
+      emit({ type: "status" });
     },
     async switchDraft(nextDraftId) {
       draftId = nextDraftId && isValidDraftId(nextDraftId) ? nextDraftId : null;
       await session.reload();
       await session.refreshDrafts();
+    },
+    syncDraftMeta(updated) {
+      if (!updated || !draftId || updated.id !== draftId) return;
+      const existingSections = draft?.sections ?? {};
+      draft = {
+        ...(draft ?? {}),
+        ...updated,
+        sections: existingSections,
+        sectionIds: Object.keys(existingSections).sort(),
+        record: {
+          ...(draft?.record ?? {}),
+          id: updated.id,
+          title: updated.title,
+          baseRevision: updated.baseRevision,
+          schemaVersion: updated.schemaVersion,
+          code: updated.code,
+          sectionKeys: updated.sectionKeys,
+          updatedAt: updated.updatedAt,
+        },
+        errors: draft?.errors ?? [],
+      };
+      draftNotFound = false;
+      syncRuntime(store?.getState().current);
+      emit({ type: "status" });
     },
     subscribe(fn) {
       listeners.add(fn);
@@ -276,6 +412,7 @@ export function createCmsSession(config = {}) {
       const changes = changesForSave(store.getState());
       if (!changes.length) return true;
       status.saving = true;
+      status.savingKind = "live";
       status.error = null;
       remoteDuringSave = null;
       emit({ type: "status" });
@@ -301,13 +438,15 @@ export function createCmsSession(config = {}) {
         return false;
       } finally {
         status.saving = false;
+        status.savingKind = null;
         remoteDuringSave = null;
         emit({ type: "status" });
       }
     },
     async saveAsNewDraft({ id, title, code, includeCurrentEdits = true }) {
-      if (status.saving) return { ok: false, error: t("saving") };
+      if (status.saving) return { ok: false, error: t("savingDraft") };
       status.saving = true;
+      status.savingKind = "draft";
       status.error = null;
       emit({ type: "status" });
       try {
@@ -327,9 +466,6 @@ export function createCmsSession(config = {}) {
           sections,
           createOnly: true,
         });
-        if (includeCurrentEdits && store) {
-          store.dispatch({ type: "saved", sectionIds: Object.keys(sections) });
-        }
         status.lastSavedAt = Date.now();
         await session.refreshDrafts();
         return { ok: true, draft: saved };
@@ -340,12 +476,14 @@ export function createCmsSession(config = {}) {
         return { ok: false, error: message, isConflict };
       } finally {
         status.saving = false;
+        status.savingKind = null;
         emit({ type: "status" });
       }
     },
     async updateCurrentDraft(opts = {}) {
-      if (!draftId || !store || status.saving) return { ok: false, error: t("saving") };
+      if (!draftId || !store || status.saving) return { ok: false, error: t("savingDraft") };
       status.saving = true;
+      status.savingKind = "draft";
       status.error = null;
       emit({ type: "status" });
       try {
@@ -380,14 +518,7 @@ export function createCmsSession(config = {}) {
         };
         draftNotFound = false;
         if (dirty.length) store.dispatch({ type: "saved", sectionIds: dirty });
-        const rt = runtime();
-        if (rt && rt.config === config) {
-          rt.draft = draft;
-          rt.draftRevision = saved.revision;
-          rt.draftNotFound = false;
-          rt.store = store.getState().current;
-          rt.editing = isDirty(store.getState());
-        }
+        syncRuntime(store.getState().current);
         status.lastSavedAt = Date.now();
         await session.refreshDrafts();
         return { ok: true, draft: saved };
@@ -399,6 +530,7 @@ export function createCmsSession(config = {}) {
         return { ok: false, error: message, isConflict };
       } finally {
         status.saving = false;
+        status.savingKind = null;
         emit({ type: "status" });
       }
     },
@@ -410,6 +542,7 @@ export function createCmsSession(config = {}) {
       }
       if (status.saving) return { ok: false, reason: "draft_save_failed", error: t("saving") };
       status.saving = true;
+      status.savingKind = "live";
       status.error = null;
       emit({ type: "status" });
       try {
@@ -423,16 +556,8 @@ export function createCmsSession(config = {}) {
         const refreshed = await loadCmsStore({ ...config, cache: false }, { allSections: true });
         meta = refreshed;
         if (store) store.dispatch({ type: "load", base: refreshed.store, defaults: config.defaults ?? {} });
-        const rt = runtime();
-        if (rt && rt.config === config) {
-          rt.draftId = draftId;
-          rt.draft = draft;
-          rt.draftRevision = draft?.revision ?? null;
-          rt.draftNotFound = false;
-          rt.result = refreshed;
-          rt.store = refreshed.store;
-          rt.editing = false;
-        }
+        syncRuntime(refreshed.store);
+        preview();
         status.lastSavedAt = Date.now();
         await session.refreshDrafts();
         return res;
@@ -441,6 +566,7 @@ export function createCmsSession(config = {}) {
         return { ok: false, reason: "draft_save_failed", error: status.error };
       } finally {
         status.saving = false;
+        status.savingKind = null;
         emit({ type: "status" });
       }
     },
@@ -462,8 +588,208 @@ export function createCmsSession(config = {}) {
         upload: (file, field) => session.uploadImage(file, field),
       };
     },
+    destroy() {
+      if (frame) {
+        cancelRaf(frame);
+        frame = 0;
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("kcms:remote-change", onRemoteChange);
+        document.removeEventListener("kcms:hydrated", onHydrated);
+      }
+      listeners.clear();
+    },
   };
   return session;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Full-viewport linked redesign draft preview (`/?draft=<slug>` with `code.previewUrl`)
+
+function createLinkedDraftPreview({ host, config, t, getDraft, getStore, getDraftId, onRemotePick }) {
+  let wrap = null;
+  let iframe = null;
+  let loadingCover = null;
+  let hintBar = null;
+  let currentSrc = null;
+  let targetOrigin = null;
+  let ready = false;
+  let inlineEnabled = false;
+  let slowTimer = 0;
+  let onMessage = null;
+
+  const clearSlowTimer = () => {
+    if (slowTimer) {
+      clearTimeout(slowTimer);
+      slowTimer = 0;
+    }
+  };
+
+  function pushNow() {
+    if (!iframe || !targetOrigin) return;
+    const data = getStore();
+    if (!data) return;
+    const cw = iframe.contentWindow;
+    if (!cw) return;
+    try {
+      cw.postMessage(
+        {
+          type: "kcms:preview-apply",
+          data,
+          baseOrigin: typeof location !== "undefined" ? location.origin : "",
+          draftId: getDraftId() ?? null,
+        },
+        targetOrigin,
+      );
+    } catch {
+      // Ignore transient frame unload errors.
+    }
+  }
+
+  function postInline(enabled) {
+    if (!iframe || !targetOrigin) return;
+    const cw = iframe.contentWindow;
+    if (!cw) return;
+    try {
+      cw.postMessage({ type: "kcms:preview-inline", enabled: Boolean(enabled) }, targetOrigin);
+    } catch {
+      // Ignore transient frame errors.
+    }
+  }
+
+  function clearInlineTarget() {
+    if (!iframe || !targetOrigin) return;
+    const cw = iframe.contentWindow;
+    if (!cw) return;
+    try {
+      cw.postMessage({ type: "kcms:preview-inline-clear" }, targetOrigin);
+    } catch {
+      // Ignore transient frame errors.
+    }
+  }
+
+  function unmount() {
+    clearSlowTimer();
+    if (onMessage && typeof window !== "undefined") window.removeEventListener("message", onMessage);
+    onMessage = null;
+    if (wrap) wrap.remove();
+    wrap = null;
+    iframe = null;
+    loadingCover = null;
+    hintBar = null;
+    currentSrc = null;
+    targetOrigin = null;
+    ready = false;
+    if (typeof document !== "undefined") document.documentElement.classList.remove("kcms-draft-preview-active");
+  }
+
+  function mount(src, title) {
+    const origin = sanitizeOrigin(src);
+    if (!origin) return unmount();
+    if (wrap && currentSrc === src && targetOrigin === origin) return;
+    unmount();
+    currentSrc = src;
+    targetOrigin = origin;
+    ready = false;
+
+    loadingCover = h("div", { class: "kcms-draft-preview-loading", role: "status" }, h("span", { text: t("loading") }));
+    hintBar = h(
+      "div",
+      { class: "kcms-preview-hint", hidden: true, role: "status" },
+      h("span", { text: t("previewSlowHint") }),
+      h("a", { class: "kcms-btn kcms-btn-ghost", href: src, target: "_blank", rel: "noopener noreferrer" }, uiIcon("external", 15), h("span", { class: "kcms-btn-label", text: t("openPreviewDirectly") })),
+      btn(t("close"), () => {
+        if (hintBar) hintBar.hidden = true;
+      }, { icon: "close", iconOnly: true, variant: "quiet" }),
+    );
+    iframe = h("iframe", {
+      class: "kcms-draft-preview-frame",
+      src,
+      title: title || t("livePreview"),
+    });
+    iframe.addEventListener("load", () => {
+      if (loadingCover) loadingCover.hidden = true;
+    });
+    wrap = h("div", { class: "kcms-draft-preview-wrap" }, hintBar, loadingCover, iframe);
+    host.prepend(wrap);
+    if (typeof document !== "undefined") document.documentElement.classList.add("kcms-draft-preview-active");
+
+    onMessage = (event) => {
+      if (!event || event.origin !== targetOrigin) return;
+      if (!iframe || event.source !== iframe.contentWindow) return;
+      const msg = event.data;
+      if (!isPlainObject(msg)) return;
+      if (msg.type === "kcms:preview-ready") {
+        ready = true;
+        clearSlowTimer();
+        if (loadingCover) loadingCover.hidden = true;
+        if (hintBar) hintBar.hidden = true;
+        pushNow();
+        if (inlineEnabled) postInline(true);
+        return;
+      }
+      if (msg.type === "kcms:preview-pick" && typeof onRemotePick === "function" && inlineEnabled) {
+        const rawRefs = Array.isArray(msg.refs)
+          ? msg.refs.filter((r) => isPlainObject(r) && typeof r.ref === "string" && KIND_ORDER.includes(r.kind))
+          : typeof msg.ref === "string" && KIND_ORDER.includes(msg.kind)
+            ? [{ kind: msg.kind, ref: msg.ref }]
+            : [];
+        if (!rawRefs.length) return;
+        const fr = iframe.getBoundingClientRect();
+        const r = isPlainObject(msg.rect) ? msg.rect : null;
+        const rect = r
+          ? {
+              top: fr.top + Number(r.top || 0),
+              left: fr.left + Number(r.left || 0),
+              right: fr.left + Number(r.right || 0),
+              bottom: fr.top + Number(r.bottom || 0),
+              width: Number(r.width || 0),
+              height: Number(r.height || 0),
+            }
+          : { top: fr.top + 80, left: fr.left + 20, right: fr.left + 220, bottom: fr.top + 120, width: 200, height: 40 };
+        onRemotePick({ refs: rawRefs, rect, locale: typeof msg.locale === "string" ? msg.locale : "" });
+      }
+    };
+    if (typeof window !== "undefined") window.addEventListener("message", onMessage);
+
+    slowTimer = setTimeout(() => {
+      slowTimer = 0;
+      if (!ready && hintBar) hintBar.hidden = false;
+      if (loadingCover) loadingCover.hidden = true;
+    }, 4000);
+  }
+
+  function sync() {
+    if (typeof window === "undefined" || window.parent !== window || config.previewMode) {
+      unmount();
+      return;
+    }
+    const d = getDraft();
+    const rawPreview = d?.code?.previewUrl;
+    if (!d || !rawPreview) {
+      unmount();
+      return;
+    }
+    const src = resolveDraftPreviewSrc(rawPreview, config.siteUrl);
+    if (!src) {
+      unmount();
+      return;
+    }
+    mount(src, d.title);
+    if (ready) pushNow();
+  }
+
+  return {
+    sync,
+    isActive: () => Boolean(wrap),
+    pushNow,
+    setInlineMode(enabled) {
+      inlineEnabled = Boolean(enabled);
+      if (wrap) postInline(inlineEnabled);
+    },
+    clearInlineTarget,
+    destroy: unmount,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -509,6 +835,13 @@ function createApp(config, me, host, opts = {}) {
   } catch {
     draftsCfg = { enabled: false, param: "draft", schemaVersion: 1 };
   }
+
+  function syncDraftQuery(nextDraftId) {
+    if (typeof history !== "undefined" && typeof history.replaceState === "function" && typeof location !== "undefined") {
+      history.replaceState(null, "", draftUrl(nextDraftId, location.href, draftsCfg.param));
+    }
+  }
+
   const app = {
     config,
     me,
@@ -522,6 +855,7 @@ function createApp(config, me, host, opts = {}) {
     page: Boolean(opts.page),
     isStudioOpen: () => false,
     onContextChanged: () => {},
+    linkedPreview: null,
     inboxCounts: {},
     chrome: new Set(),
     refreshChrome() {
@@ -561,7 +895,23 @@ function createApp(config, me, host, opts = {}) {
       if (ok) session.discard();
       return Boolean(ok);
     },
+    async confirmValidation(storeData, sectionIds) {
+      const problems = collectValidationProblems(config, storeData, sectionIds);
+      if (!problems.length) return true;
+      const proceed = await confirmDialog(app.host, {
+        title: t("validationWarningTitle"),
+        message: t("validationWarningBody", { n: problems.length }),
+        cancelLabel: t("reviewErrors"),
+        choices: [{ label: t("publishAnyway"), value: true, variant: "danger" }],
+      });
+      return Boolean(proceed);
+    },
     async save() {
+      if (!session.state) return false;
+      const changes = changesForSave(session.state);
+      if (!changes.length) return true;
+      const checkIds = changes.filter((c) => !c.reset).map((c) => c.sectionId);
+      if (checkIds.length && !(await app.confirmValidation(session.state.current, checkIds))) return false;
       const ok = await session.save();
       if (ok) toast(app.host, t("saved"), "success");
       else if (session.status.error) toast(app.host, t("saveFailed", { message: session.status.error }), "error", 6000);
@@ -582,23 +932,14 @@ function createApp(config, me, host, opts = {}) {
       toast(app.host, t("linkCopied"), "success");
     },
     async switchContext(nextDraftId) {
-      if (!app.page && !app.isStudioOpen()) {
-        if (session.state && isDirty(session.state)) {
-          const ok = await app.confirmDiscard();
-          if (!ok) return false;
-        }
-        location.assign(draftUrl(nextDraftId, undefined, draftsCfg.param));
-        return true;
-      }
       if (session.state && isDirty(session.state)) {
         const ok = await app.confirmDiscard();
         if (!ok) return false;
       }
       try {
         await session.switchDraft(nextDraftId);
-        if (typeof history !== "undefined" && typeof history.replaceState === "function" && typeof location !== "undefined") {
-          history.replaceState(null, "", draftUrl(nextDraftId, location.href, draftsCfg.param));
-        }
+        syncDraftQuery(session.draftId);
+        app.linkedPreview?.sync();
         app.onContextChanged();
         app.refreshChrome();
         return true;
@@ -607,12 +948,23 @@ function createApp(config, me, host, opts = {}) {
         return false;
       }
     },
-    openNewDraftModal({ mode = "create", draft: existingDraft = null } = {}) {
+    async openNewDraftModal({ mode = "create", draft: existingDraft = null } = {}) {
       const isEdit = mode === "edit" && existingDraft;
+      if (mode === "create" && session.state && isDirty(session.state)) {
+        const ok = await app.confirmDiscard();
+        if (!ok) return;
+      }
       let slugTouched = Boolean(isEdit);
       const fallbackSlug = `draft-${Date.now().toString(36).slice(-5)}`;
 
+      const titleId = modalUid("title");
+      const slugId = modalUid("slug");
+      const previewId = modalUid("preview");
+      const branchId = modalUid("branch");
+      const prId = modalUid("pr");
+
       const titleInput = h("input", {
+        id: titleId,
         class: "kcms-input",
         type: "text",
         value: isEdit ? existingDraft.title : "",
@@ -620,6 +972,7 @@ function createApp(config, me, host, opts = {}) {
         attrs: { autocomplete: "off" },
       });
       const slugInput = h("input", {
+        id: slugId,
         class: "kcms-input",
         type: "text",
         value: isEdit ? existingDraft.id : "",
@@ -627,18 +980,21 @@ function createApp(config, me, host, opts = {}) {
         attrs: { dir: "ltr", spellcheck: "false", autocomplete: "off", placeholder: "spring-launch" },
       });
       const previewInput = h("input", {
+        id: previewId,
         class: "kcms-input",
         type: "url",
         value: isEdit ? existingDraft.code?.previewUrl ?? "" : "",
         attrs: { dir: "ltr", spellcheck: "false", placeholder: "https://pr-12.example.com/" },
       });
       const branchInput = h("input", {
+        id: branchId,
         class: "kcms-input",
         type: "text",
         value: isEdit ? existingDraft.code?.branch ?? "" : "",
         attrs: { dir: "ltr", spellcheck: "false", placeholder: "redesign/spring" },
       });
       const prInput = h("input", {
+        id: prId,
         class: "kcms-input",
         type: "number",
         value: isEdit && existingDraft.code?.pullRequest ? String(existingDraft.code.pullRequest) : "",
@@ -694,14 +1050,15 @@ function createApp(config, me, host, opts = {}) {
               expectedRevision: existingDraft.revision ?? null,
             });
             if (session.draftId === existingDraft.id) {
-              await session.reload();
+              // Update active draft metadata in memory so unsaved edits are never lost.
+              session.syncDraftMeta(updated);
             }
             await session.refreshDrafts();
+            app.linkedPreview?.sync();
             app.onContextChanged();
             app.refreshChrome();
             toast(app.host, t("draftSaved"), "success");
             modal.close();
-            void updated;
             return;
           }
 
@@ -719,16 +1076,15 @@ function createApp(config, me, host, opts = {}) {
           }
           modal.close();
           toast(app.host, t("draftCreated", { title: res.draft.title }), "success");
-          if (includeCurrentEdits && !app.page && !app.isStudioOpen()) {
-            location.assign(draftUrl(res.draft.id, undefined, draftsCfg.param));
-            return;
+          try {
+            await session.switchDraft(res.draft.id);
+            syncDraftQuery(res.draft.id);
+            app.linkedPreview?.sync();
+            app.onContextChanged();
+            app.refreshChrome();
+          } catch (switchErr) {
+            toast(app.host, t("loadFailed", { message: switchErr?.message ?? String(switchErr) }), "error", 6000);
           }
-          await session.switchDraft(res.draft.id);
-          if (typeof history !== "undefined" && typeof history.replaceState === "function" && typeof location !== "undefined") {
-            history.replaceState(null, "", draftUrl(res.draft.id, location.href, draftsCfg.param));
-          }
-          app.onContextChanged();
-          app.refreshChrome();
         } catch (error) {
           errEl.textContent = error instanceof Error ? error.message : String(error);
           errEl.hidden = false;
@@ -741,20 +1097,27 @@ function createApp(config, me, host, opts = {}) {
       const form = h(
         "form",
         { class: "kcms-draft-form", onSubmit: submit },
-        h("div", { class: "kcms-field" },
-          h("label", { class: "kcms-label", text: t("draftTitle") }),
-          titleInput),
-        h("div", { class: "kcms-field" },
-          h("label", { class: "kcms-label", text: t("draftSlug") }),
+        h("div", { class: "kcms-field" }, h("label", { class: "kcms-label", attrs: { for: titleId }, text: t("draftTitle") }), titleInput),
+        h(
+          "div",
+          { class: "kcms-field" },
+          h("label", { class: "kcms-label", attrs: { for: slugId }, text: t("draftSlug") }),
           slugInput,
-          !isEdit && h("p", { class: "kcms-help", text: t("draftSlugHelp") })),
-        h("div", { class: "kcms-field" },
-          h("label", { class: "kcms-label", text: t("draftPreviewUrl") }),
+          !isEdit && h("p", { class: "kcms-help", text: t("draftSlugHelp") }),
+        ),
+        h(
+          "div",
+          { class: "kcms-field" },
+          h("label", { class: "kcms-label", attrs: { for: previewId }, text: t("draftPreviewUrl") }),
           previewInput,
-          h("p", { class: "kcms-help", text: t("draftPreviewUrlHelp") })),
-        h("div", { class: "kcms-draft-form-row" },
-          h("div", { class: "kcms-field" }, h("label", { class: "kcms-label", text: t("draftBranch") }), branchInput),
-          h("div", { class: "kcms-field" }, h("label", { class: "kcms-label", text: t("draftPrNumber") }), prInput)),
+          h("p", { class: "kcms-help", text: t("draftPreviewUrlHelp") }),
+        ),
+        h(
+          "div",
+          { class: "kcms-draft-form-row" },
+          h("div", { class: "kcms-field" }, h("label", { class: "kcms-label", attrs: { for: branchId }, text: t("draftBranch") }), branchInput),
+          h("div", { class: "kcms-field" }, h("label", { class: "kcms-label", attrs: { for: prId }, text: t("draftPrNumber") }), prInput),
+        ),
         errEl,
       );
       modal = modalDialog(app.host, {
@@ -804,7 +1167,7 @@ function createApp(config, me, host, opts = {}) {
           t("publishDraftDesc"),
           async () => {
             modal.close();
-            await app.publishDraftFlow(session.draftId);
+            await app.publishDraftFlow(session.draftId, { skipConfirm: true });
           },
         ),
       );
@@ -815,9 +1178,40 @@ function createApp(config, me, host, opts = {}) {
         className: "kcms-dialog-choices",
       });
     },
-    async publishDraftFlow(targetDraftId, { force = false } = {}) {
+    async publishDraftFlow(targetDraftId, { force = false, skipConfirm = false } = {}) {
       if (!targetDraftId) return false;
       const isCurrent = targetDraftId === session.draftId;
+      const targetSummary =
+        (isCurrent ? session.draft : null) ?? session.drafts.find((d) => d.id === targetDraftId) ?? null;
+      const draftTitle = targetSummary?.title ?? targetDraftId;
+
+      if (!force && !skipConfirm) {
+        const ok = await confirmDialog(app.host, {
+          title: t("publishDraft"),
+          message: t("publishDraftConfirm", { title: draftTitle }),
+          cancelLabel: t("cancel"),
+          choices: [{ label: t("publishDraft"), value: true, variant: "primary" }],
+        });
+        if (!ok) return false;
+      }
+
+      if (!force) {
+        if (isCurrent && session.state) {
+          const sectionIds = [...new Set([...(session.draft?.sectionIds ?? []), ...dirtySections(session.state)])];
+          if (sectionIds.length && !(await app.confirmValidation(session.state.current, sectionIds))) return false;
+        } else {
+          try {
+            const loaded = await loadDraft(config, targetDraftId);
+            if (loaded && loaded.sectionIds.length) {
+              const baseStore = mergeStore(session.meta?.store ?? config.defaults ?? {}, loaded.sections);
+              if (!(await app.confirmValidation(baseStore, loaded.sectionIds))) return false;
+            }
+          } catch {
+            // Proceed; publishDraft will surface load errors.
+          }
+        }
+      }
+
       let res;
       try {
         res = isCurrent
@@ -835,7 +1229,7 @@ function createApp(config, me, host, opts = {}) {
             cancelLabel: t("cancel"),
             choices: [{ label: t("publishAnyway"), value: true, variant: "danger" }],
           });
-          if (confirmForce) return app.publishDraftFlow(targetDraftId, { force: true });
+          if (confirmForce) return app.publishDraftFlow(targetDraftId, { force: true, skipConfirm: true });
           return false;
         }
         const msg = "error" in res && res.error ? res.error : t("draftNotFound", { id: targetDraftId });
@@ -847,39 +1241,65 @@ function createApp(config, me, host, opts = {}) {
         await session.refreshDrafts();
         if (!session.draftId && session.store && !isDirty(session.store.getState())) await session.reload();
       }
+      if (isCurrent && res.draftDeleted) {
+        syncDraftQuery(null);
+      }
+      app.linkedPreview?.sync();
       app.onContextChanged();
       app.refreshChrome();
-      if (isCurrent && res.draftDeleted) {
-        if (!app.page && !app.isStudioOpen()) {
-          location.assign(draftUrl(null, undefined, draftsCfg.param));
-        } else if (typeof history !== "undefined" && typeof history.replaceState === "function" && typeof location !== "undefined") {
-          history.replaceState(null, "", draftUrl(null, location.href, draftsCfg.param));
-        }
-      }
       return true;
     },
     async cleanUnusedUploadsFlow() {
       try {
-        const uploads = await listUploads();
+        const listed = await listUploadsDetailed();
+        if (!listed.supported) {
+          toast(app.host, t("uploadsListUnsupported"), "info", 5500);
+          return { supported: false };
+        }
+        const uploads = listed.uploads;
         if (!uploads.length) {
           toast(app.host, t("noUploadsFound"), "info");
-          return;
+          return { supported: true, deleted: 0 };
         }
-        const [live, allDrafts] = await Promise.all([
-          loadCmsStore({ ...config, cache: false }, { allSections: true }),
-          app.draftsEnabled ? listDrafts(config) : Promise.resolve([]),
-        ]);
-        const loadedDrafts = await Promise.all(allDrafts.map((d) => loadDraft(config, d.id).catch(() => null)));
+        const live = await loadCmsStore({ ...config, cache: false }, { allSections: true });
+        if (live.errors.length > 0) {
+          toast(app.host, t("cleanUnusedAborted"), "error", 6000);
+          return { supported: true, aborted: true };
+        }
+        let allDrafts = [];
+        let allSubmissions = [];
+        if (app.draftsEnabled) {
+          try {
+            [allDrafts, allSubmissions] = await Promise.all([listDrafts(config), listSubmissions(config)]);
+          } catch {
+            toast(app.host, t("cleanUnusedAborted"), "error", 6000);
+            return { supported: true, aborted: true };
+          }
+        }
+        let loadedDrafts;
+        try {
+          loadedDrafts = await Promise.all(
+            allDrafts.map(async (d) => {
+              const loaded = await loadDraft(config, d.id);
+              if (!loaded || loaded.errors.length > 0) throw new Error(`Could not load draft ${d.id}`);
+              return loaded;
+            }),
+          );
+        } catch {
+          toast(app.host, t("cleanUnusedAborted"), "error", 6000);
+          return { supported: true, aborted: true };
+        }
         const referenced = collectReferencedUploadIds([
           live.store,
           live.overrides,
-          ...loadedDrafts.map((d) => d?.sections),
+          ...loadedDrafts.map((d) => d.sections),
+          ...allSubmissions.map((s) => s.sections),
           session.state?.current,
         ]);
         const unused = uploads.filter((u) => !referenced.has(u.id));
         if (!unused.length) {
           toast(app.host, t("allUploadsInUse", { n: uploads.length }), "info");
-          return;
+          return { supported: true, deleted: 0 };
         }
         const totalBytes = unused.reduce((sum, u) => sum + (typeof u.sizeBytes === "number" ? u.sizeBytes : 0), 0);
         const sizeLabel = formatBytes(totalBytes);
@@ -889,7 +1309,7 @@ function createApp(config, me, host, opts = {}) {
           cancelLabel: t("cancel"),
           choices: [{ label: t("deleteUnusedAction", { n: unused.length }), value: true, variant: "danger" }],
         });
-        if (!ok) return;
+        if (!ok) return { supported: true, deleted: 0 };
         let deletedCount = 0;
         let freedBytes = 0;
         for (const item of unused) {
@@ -902,8 +1322,10 @@ function createApp(config, me, host, opts = {}) {
           }
         }
         toast(app.host, t("cleanedUnused", { n: deletedCount, size: formatBytes(freedBytes) }), "success", 5000);
+        return { supported: true, deleted: deletedCount };
       } catch (error) {
         toast(app.host, t("cleanUnusedFailed", { message: error?.message ?? String(error) }), "error", 6000);
+        return { supported: true, error };
       }
     },
     exportDraft() {
@@ -913,6 +1335,7 @@ function createApp(config, me, host, opts = {}) {
     },
   };
   session.subscribe((action) => {
+    if (action.type !== "status") app.linkedPreview?.pushNow();
     if (action.type !== "set" || action.coalesceKey === null) app.refreshChrome();
     else scheduleChrome(app);
   });
@@ -938,7 +1361,7 @@ function backupName(config, kind) {
 function statusText(app) {
   const s = app.session.status;
   const state = app.session.state;
-  if (s.saving) return { text: app.t("saving"), kind: "busy" };
+  if (s.saving) return { text: s.savingKind === "draft" ? app.t("savingDraft") : app.t("saving"), kind: "busy" };
   if (!state) return { text: s.loading ? app.t("loading") : "", kind: "idle" };
   const n = changeCount(state);
   if (n === 0) return { text: app.session.draftId ? app.t("noDraftChanges") : app.t("noChanges"), kind: "clean" };
@@ -957,27 +1380,45 @@ function renderBanners(app) {
     }
   };
   if (s.conflict)
-    out.push(h("div", { class: "kcms-banner kcms-banner-warn", role: "alert" },
-      h("span", { text: app.session.draftId ? app.t("draftConflict") : app.t("conflict") }),
-      btn(app.t("exportDraft"), () => app.exportDraft(), { variant: "ghost", icon: "download" }),
-      btn(app.t("reloadLatest"), reload, { variant: "primary", icon: "refresh" })));
+    out.push(
+      h(
+        "div",
+        { class: "kcms-banner kcms-banner-warn", role: "alert" },
+        h("span", { text: app.session.draftId ? app.t("draftConflict") : app.t("conflict") }),
+        btn(app.t("exportDraft"), () => app.exportDraft(), { variant: "ghost", icon: "download" }),
+        btn(app.t("reloadLatest"), reload, { variant: "primary", icon: "refresh" }),
+      ),
+    );
   else if (s.remoteChanged)
-    out.push(h("div", { class: "kcms-banner kcms-banner-info", role: "status" },
-      h("span", { text: app.t("remoteChange") }),
-      btn(app.t("reloadLatest"), async () => {
-        if (app.session.state && isDirty(app.session.state)) {
-          const ok = await confirmDialog(app.host, { message: app.t("discardConfirm"), cancelLabel: app.t("cancel"), choices: [{ label: app.t("reloadLatest"), value: true, variant: "danger" }] });
-          if (!ok) return;
-        }
-        reload();
-      }, { variant: "ghost", icon: "refresh" })));
+    out.push(
+      h(
+        "div",
+        { class: "kcms-banner kcms-banner-info", role: "status" },
+        h("span", { text: app.t("remoteChange") }),
+        btn(
+          app.t("reloadLatest"),
+          async () => {
+            if (app.session.state && isDirty(app.session.state)) {
+              const ok = await confirmDialog(app.host, {
+                message: app.t("discardConfirm"),
+                cancelLabel: app.t("cancel"),
+                choices: [{ label: app.t("reloadLatest"), value: true, variant: "danger" }],
+              });
+              if (!ok) return;
+            }
+            reload();
+          },
+          { variant: "ghost", icon: "refresh" },
+        ),
+      ),
+    );
   if (s.error)
     out.push(h("div", { class: "kcms-banner kcms-banner-error", role: "alert" }, h("span", { text: app.t("saveFailed", { message: s.error }) })));
   return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Toolbar, auth slot and save bar
+// Toolbar, draft banner, auth slot and save bar
 
 /** This page without an editor hash (`#cms-…`), to come back to after signing out. */
 function publicPageHref() {
@@ -1013,17 +1454,38 @@ function createToolbar(app, inline, studio) {
   const t = app.t;
   const editBtn = btn(t("editPage"), () => inline.toggle(), { icon: "pencil", class: "kcms-tool", attrs: { "aria-pressed": "false" } });
   const studioBtn = btn(t("contentStudio"), () => studio.open(), { icon: "studio", class: "kcms-tool" });
+  const draftsBadge = h("span", { class: "kcms-count", hidden: true });
+  const draftsBtn = app.draftsEnabled
+    ? btn(t("drafts"), () => studio.open({ drafts: true }), { icon: "draft", class: "kcms-tool" })
+    : null;
+  if (draftsBtn) draftsBtn.append(draftsBadge);
   const badge = h("span", { class: "kcms-count", hidden: true });
   const inboxBtn = (app.config.collections ?? []).length
     ? btn(t("inbox"), () => studio.open({ collection: app.config.collections[0].name }), { icon: "inbox", class: "kcms-tool" })
     : null;
   if (inboxBtn) inboxBtn.append(badge);
   const outBtn = btn(t("signOut"), () => signOut(app.config, publicPageHref()), { icon: "logout", class: "kcms-tool kcms-tool-quiet" });
-  const bar = h("div", { class: "kcms-toolbar", role: "toolbar", attrs: { "aria-label": t("ownerTools") } }, editBtn, studioBtn, inboxBtn, outBtn);
+  const bar = h(
+    "div",
+    { class: "kcms-toolbar", role: "toolbar", attrs: { "aria-label": t("ownerTools") } },
+    editBtn,
+    studioBtn,
+    draftsBtn,
+    inboxBtn,
+    outBtn,
+  );
   app.host.append(bar);
   app.chrome.add(() => {
     editBtn.setAttribute("aria-pressed", String(inline.on));
     editBtn.querySelector(".kcms-btn-label").textContent = inline.on ? t("doneEditing") : t("editPage");
+    if (draftsBtn) {
+      const subCount = app.session.submissions.length;
+      const draftCount = app.session.drafts.length;
+      const count = subCount > 0 ? subCount : draftCount;
+      draftsBadge.hidden = count === 0;
+      draftsBadge.textContent = count > 99 ? "99+" : String(count);
+      draftsBadge.classList.toggle("is-muted", subCount === 0 && draftCount > 0);
+    }
     const n = app.totalUnread();
     badge.hidden = n === 0;
     badge.textContent = n > 99 ? "99+" : String(n);
@@ -1033,23 +1495,54 @@ function createToolbar(app, inline, studio) {
   return bar;
 }
 
-function createDraftBanner(app, inline, studio) {
+function createDraftBanner(app, studio) {
   const t = app.t;
-  const bar = h("div", { class: "kcms-draft-bar", role: "region", attrs: { "aria-label": t("draftBadge") }, hidden: true });
+  const bar = h("div", { class: "kcms-draft-bar kcms-draft-banner", role: "region", attrs: { "aria-label": t("draftBadge") }, hidden: true });
   app.host.append(bar);
   let lastSig = "";
+
+  const syncBarHeight = () => {
+    if (typeof document === "undefined") return;
+    if (bar.hidden) {
+      document.documentElement.classList.remove("kcms-has-draft-bar");
+      document.documentElement.style.removeProperty("--kcms-draft-bar-h");
+      return;
+    }
+    const height = Math.ceil(bar.getBoundingClientRect().height || bar.offsetHeight || 0);
+    document.documentElement.classList.add("kcms-has-draft-bar");
+    if (height > 0) document.documentElement.style.setProperty("--kcms-draft-bar-h", `${height}px`);
+  };
+
+  let ro = null;
+  if (typeof ResizeObserver === "function") {
+    ro = new ResizeObserver(syncBarHeight);
+    ro.observe(bar);
+  }
+  const onResize = () => syncBarHeight();
+  if (typeof window !== "undefined") window.addEventListener("resize", onResize);
+
   app.chrome.add(() => {
     const draftId = app.session.draftId;
     const hide = !draftId || studio.isOpen;
     bar.hidden = hide;
-    if (hide) return;
+    if (hide) {
+      syncBarHeight();
+      return;
+    }
     const rt = globalThis.__kitshnCms;
     const draft = app.session.draft ?? (rt && rt.draftId === draftId ? rt.draft : null);
     const notFound = app.session.draftNotFound || (rt && rt.draftId === draftId && rt.draftNotFound);
     const title = draft?.title ?? draftId;
+    const linkedUrl = draft?.code?.previewUrl ? sanitizePreviewUrl(draft.code.previewUrl) : null;
     const draftsList = app.session.drafts ?? [];
-    const sig = JSON.stringify([draftId, title, notFound, inline.on, app.session.status.saving, draftsList.map((d) => [d.id, d.title])]);
-    if (sig === lastSig) return;
+    const dirty = Boolean(app.session.state && isDirty(app.session.state));
+    const sectionCount = draft?.sectionIds?.length ?? 0;
+    const canPublish = !notFound && !app.session.status.saving && (sectionCount > 0 || dirty);
+    const sig = JSON.stringify([draftId, title, notFound, linkedUrl, canPublish, app.session.status.saving, draftsList.map((d) => [d.id, d.title])]);
+    if (sig === lastSig) {
+      syncBarHeight();
+      return;
+    }
     lastSig = sig;
     const switcher = h(
       "select",
@@ -1063,21 +1556,43 @@ function createDraftBanner(app, inline, studio) {
     switcher.addEventListener("change", () => {
       app.switchContext(switcher.value || null);
     });
-    const liveHref = draftUrl(null, undefined, app.draftsCfg.param);
     bar.replaceChildren(
-      h("div", { class: "kcms-draft-bar-info" },
+      h(
+        "div",
+        { class: "kcms-draft-bar-info" },
         h("span", { class: "kcms-draft-badge", text: t("draftBadge") }),
-        h("strong", { class: "kcms-draft-bar-title", text: notFound ? t("draftNotFound", { id: draftId }) : title }),
-        switcher),
-      h("div", { class: "kcms-draft-bar-actions" },
+        notFound && h("strong", { class: "kcms-draft-bar-title", text: t("draftNotFound", { id: draftId }) }),
+        switcher,
+      ),
+      h(
+        "div",
+        { class: "kcms-draft-bar-actions" },
+        linkedUrl &&
+          h(
+            "a",
+            { class: "kcms-btn kcms-btn-ghost", href: linkedUrl, target: "_blank", rel: "noopener noreferrer" },
+            uiIcon("external", 15),
+            h("span", { class: "kcms-btn-label", text: t("openPreviewFull") }),
+          ),
         !notFound && btn(t("copyShareLink"), () => app.copyDraftLink(draftId), { variant: "ghost", icon: "link" }),
-        !notFound && btn(inline.on ? t("doneEditing") : t("editPage"), () => inline.toggle(), { variant: "ghost", icon: "pencil" }),
-        btn(t("contentStudio"), () => studio.open(), { variant: "ghost", icon: "studio" }),
-        !notFound && btn(t("publishDraft"), () => app.publishDraftFlow(draftId), { variant: "primary", icon: "send", disabled: app.session.status.saving }),
-        h("a", { class: "kcms-btn kcms-btn-quiet", href: liveHref }, h("span", { class: "kcms-btn-label", text: t("backToLive") }))),
+        !notFound && btn(t("publishDraft"), () => app.publishDraftFlow(draftId), { variant: "primary", icon: "send", disabled: !canPublish }),
+        btn(t("backToLive"), () => app.switchContext(null), { variant: "quiet" }),
+      ),
     );
+    raf(syncBarHeight);
   });
-  return bar;
+
+  return {
+    el: bar,
+    destroy() {
+      ro?.disconnect();
+      if (typeof window !== "undefined") window.removeEventListener("resize", onResize);
+      if (typeof document !== "undefined") {
+        document.documentElement.classList.remove("kcms-has-draft-bar");
+        document.documentElement.style.removeProperty("--kcms-draft-bar-h");
+      }
+    },
+  };
 }
 
 function createSaveBar(app, inline, studio) {
@@ -1096,9 +1611,12 @@ function createSaveBar(app, inline, studio) {
     "div",
     { class: "kcms-savebar", role: "region", attrs: { "aria-label": t("publishLive") }, hidden: true },
     banners,
-    h("div", { class: "kcms-savebar-row" },
+    h(
+      "div",
+      { class: "kcms-savebar-row" },
       h("span", { class: "kcms-savebar-status" }, h("span", { class: "kcms-dot" }), text),
-      h("div", { class: "kcms-savebar-actions" }, undoBtn, redoBtn, discardBtn, newDraftBtn, saveBtn, doneBtn)),
+      h("div", { class: "kcms-savebar-actions" }, undoBtn, redoBtn, discardBtn, newDraftBtn, saveBtn, doneBtn),
+    ),
   );
   app.host.append(bar);
   app.chrome.add(() => {
@@ -1126,17 +1644,20 @@ function createSaveBar(app, inline, studio) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Inline page editing
+// Inline page editing (host DOM + linked cross-origin preview iframe)
 
-function elementLocale(el, app) {
-  const lang = el.closest("[lang]")?.getAttribute("lang") ?? app.locale;
+function elementLocale(el, app, explicitLocale) {
+  const lang = explicitLocale || el?.closest?.("[lang]")?.getAttribute("lang") || app.locale;
   return String(lang).slice(0, 2).toLowerCase();
 }
 
 function inferField(value, kind) {
   if (kind === "gallery" || (Array.isArray(value) && value.every((v) => isPlainObject(v) && typeof v.src === "string"))) return { type: "gallery" };
-  if (kind === "image" || (isPlainObject(value) && typeof value.src === "string")) return { type: "image" };
+  if (kind === "image" || kind === "bg" || (isPlainObject(value) && typeof value.src === "string")) return { type: "image" };
   if (kind === "paragraphs" || (Array.isArray(value) && value.every((v) => typeof v === "string"))) return { type: "paragraphs" };
+  if (kind === "lines") return { type: "textarea" };
+  if (kind === "tel") return { type: "phone" };
+  if (kind === "mailto") return { type: "email" };
   if (kind === "href") return { type: "url" };
   if (typeof value === "number") return { type: "number" };
   if (typeof value === "boolean") return { type: "boolean" };
@@ -1149,8 +1670,8 @@ const lastKey = (path) => {
   return last ?? "";
 };
 
-/** The field and path that edit one `sectionId:path` reference on the page, resolving `{ en, he }` values. */
-function resolveEditTarget(app, ref, kind, el) {
+/** The field and path that edit one `sectionId:path` reference on the page, resolving `{ en, he, ar }` values. */
+function resolveEditTarget(app, ref, kind, el, explicitLocale) {
   const { sectionId, path } = parseRef(ref);
   const state = app.session.state;
   const section = state.current[sectionId];
@@ -1158,7 +1679,7 @@ function resolveEditTarget(app, ref, kind, el) {
   let value = path ? getByPath(section, path) : section;
   const locales = app.config.locales ?? DEFAULT_LOCALES;
   if (isPlainObject(value) && !Object.hasOwn(value, "src") && locales.some((l) => Object.hasOwn(value, l))) {
-    const loc = elementLocale(el, app);
+    const loc = elementLocale(el, app, explicitLocale);
     editPath = joinPath(path, locales.includes(loc) ? loc : locales[0]);
     value = getByPath(section, editPath);
   }
@@ -1176,6 +1697,7 @@ function resolveEditTarget(app, ref, kind, el) {
 function createInline(app, getStudio) {
   const added = [];
   let popover = null;
+  let backdrop = null;
   let badge = null;
   const doc = document;
   const api = {
@@ -1201,9 +1723,11 @@ function createInline(app, getStudio) {
         doc.addEventListener("mouseover", onOver);
         doc.addEventListener("focusin", onOver);
         window.addEventListener("scroll", hideBadge, { passive: true, capture: true });
+        app.linkedPreview?.setInlineMode(true);
       } else {
         closePopover();
         hideBadge();
+        app.linkedPreview?.setInlineMode(false);
         doc.removeEventListener("mouseover", onOver);
         doc.removeEventListener("focusin", onOver);
         window.removeEventListener("scroll", hideBadge, { capture: true });
@@ -1214,6 +1738,18 @@ function createInline(app, getStudio) {
         doc.removeEventListener("keydown", onKey, true);
       }
       app.refreshChrome();
+    },
+    openRemotePick({ refs, rect, locale }) {
+      if (!api.on || !refs?.length) return;
+      const studioFocus = refs.find((r) => STUDIO_FOCUS_KINDS.has(r.kind));
+      if (studioFocus) {
+        const { sectionId, path } = parseRef(studioFocus.ref);
+        closePopover();
+        app.linkedPreview?.clearInlineTarget();
+        getStudio().open({ focus: { sectionId, path } });
+        return;
+      }
+      showPopover(null, refs, { remote: true, rect, locale });
     },
     close: () => closePopover(),
   };
@@ -1226,20 +1762,33 @@ function createInline(app, getStudio) {
   function hideBadge() {
     if (badge) badge.hidden = true;
   }
+  function badgeLabelFor(el, kind) {
+    const ref = el.getAttribute(`data-cms-${kind}`);
+    const { sectionId, path } = parseRef(ref);
+    let field = null;
+    try {
+      field = fieldAtPath(app.config, sectionId, path);
+    } catch {
+      field = null;
+    }
+    return labelOf(field?.label, app.locale) || humanize(lastKey(path)) || app.sectionLabel(sectionId);
+  }
   function onOver(e) {
     const el = popover ? null : target(e.target);
     if (!el) return hideBadge();
     const kind = KIND_ORDER.find((k) => el.hasAttribute(`data-cms-${k}`));
-    const { sectionId, path } = parseRef(el.getAttribute(`data-cms-${kind}`));
+    if (!kind) return hideBadge();
     if (!badge) {
       badge = h("span", { class: "kcms-edit-badge", attrs: { "aria-hidden": "true" } }, uiIcon("pencil", 12), h("span"));
       app.host.append(badge);
     }
-    badge.lastChild.textContent = humanize(lastKey(path)) || app.sectionLabel(sectionId);
+    badge.lastChild.textContent = badgeLabelFor(el, kind);
     const rect = el.getBoundingClientRect();
     badge.hidden = false;
+    const bw = badge.offsetWidth || 120;
+    const anchor = app.dir === "rtl" ? rect.right - bw : rect.left;
     badge.style.top = `${Math.round(Math.max(rect.top - 4, 24))}px`;
-    badge.style.left = `${Math.round(Math.min(Math.max(rect.left, 8), window.innerWidth - 160))}px`;
+    badge.style.left = `${Math.round(Math.min(Math.max(anchor, 8), Math.max(8, window.innerWidth - bw - 8)))}px`;
   }
   function onClick(e) {
     if (app.host.contains(e.target) || (popover && popover.contains(e.target))) return;
@@ -1258,9 +1807,9 @@ function createInline(app, getStudio) {
 
   function open(el) {
     const refs = KIND_ORDER.filter((k) => el.hasAttribute(`data-cms-${k}`)).map((kind) => ({ kind, ref: el.getAttribute(`data-cms-${kind}`) }));
-    const media = refs.find((r) => r.kind === "gallery" || r.kind === "image");
-    if (media) {
-      const { sectionId, path } = parseRef(media.ref);
+    const studioFocus = refs.find((r) => STUDIO_FOCUS_KINDS.has(r.kind));
+    if (studioFocus) {
+      const { sectionId, path } = parseRef(studioFocus.ref);
       closePopover();
       getStudio().open({ focus: { sectionId, path } });
       return;
@@ -1269,62 +1818,93 @@ function createInline(app, getStudio) {
   }
 
   function closePopover() {
+    if (backdrop) {
+      backdrop.remove();
+      backdrop = null;
+    }
     if (!popover) return;
     popover.cleanup();
     popover.remove();
     popover = null;
   }
 
-  function showPopover(el, refs) {
+  function showPopover(el, refs, opts = {}) {
     closePopover();
     hideBadge();
     app.session.endTyping();
-    const startPast = app.session.state.past.length;
     const ui = new Map();
-    const targets = refs.map(({ kind, ref }) => resolveEditTarget(app, ref, kind, el));
+    const targets = refs.map(({ kind, ref }) => resolveEditTarget(app, ref, kind, el, opts.locale));
     const first = targets[0];
-    const body = h("div", { class: "kcms-popover-body" },
+    // Snapshot pre-popover section values so Cancel works reliably even at HISTORY_LIMIT.
+    const snapshots = new Map();
+    for (const tg of targets) {
+      if (!snapshots.has(tg.sectionId)) snapshots.set(tg.sectionId, cloneJson(app.session.state.current[tg.sectionId]));
+    }
+    const body = h(
+      "div",
+      { class: "kcms-popover-body" },
       targets.map((tg) => {
         const ctx = app.session.fieldContext(tg.sectionId, ui, app.host);
-        const loc = elementLocale(el, app);
+        const loc = elementLocale(el, app, opts.locale);
         const editor = renderField(ctx, tg.field, tg.path);
         if (tg.field.type === "text" || tg.field.type === "textarea" || tg.field.type === "paragraphs") editor.setAttribute("dir", localeDir(loc));
         return editor;
-      }));
+      }),
+    );
     const cancel = () => {
-      while (app.session.state.past.length > startPast) app.session.undo();
+      app.session.endTyping();
+      for (const [secId, snap] of snapshots) {
+        if (!deepEqual(app.session.state.current[secId], snap)) {
+          app.session.dispatch({ type: "replace-section", sectionId: secId, value: snap });
+        }
+      }
       closePopover();
+      if (opts.remote) app.linkedPreview?.clearInlineTarget();
+      else el?.focus?.({ preventScroll: true });
     };
     const done = () => {
       app.session.endTyping();
       closePopover();
-      el.focus?.({ preventScroll: true });
+      if (opts.remote) app.linkedPreview?.clearInlineTarget();
+      else el?.focus?.({ preventScroll: true });
     };
     const box = h(
       "div",
       { class: "kcms-popover", role: "dialog", attrs: { "aria-label": `${app.t("editing")}: ${app.sectionLabel(first.sectionId)}` } },
-      h("div", { class: "kcms-popover-head" },
+      h(
+        "div",
+        { class: "kcms-popover-head" },
         h("span", { class: "kcms-popover-title", text: app.sectionLabel(first.sectionId) }),
-        btn(app.t("close"), done, { icon: "close", iconOnly: true, variant: "quiet" })),
+        btn(app.t("close"), done, { icon: "close", iconOnly: true, variant: "quiet" }),
+      ),
       body,
-      h("div", { class: "kcms-popover-foot" },
-        btn(app.t("contentStudio"), () => {
-          done();
-          getStudio().open({ focus: { sectionId: first.sectionId, path: first.path } });
-        }, { variant: "quiet", icon: "studio" }),
+      h(
+        "div",
+        { class: "kcms-popover-foot" },
+        btn(
+          app.t("contentStudio"),
+          () => {
+            done();
+            getStudio().open({ focus: { sectionId: first.sectionId, path: first.path } });
+          },
+          { variant: "quiet", icon: "studio" },
+        ),
         h("span", { class: "kcms-spacer" }),
         btn(app.t("cancel"), cancel, { variant: "ghost" }),
-        btn(app.t("apply"), done, { variant: "primary" })),
+        btn(app.t("apply"), done, { variant: "primary" }),
+      ),
     );
-    el.classList.add("kcms-editing-target");
+    if (el) el.classList.add("kcms-editing-target");
     const place = () => {
       if (typeof window === "undefined" || window.innerWidth < 640) return;
-      const rect = el.getBoundingClientRect();
+      const rect = el ? el.getBoundingClientRect() : opts.rect;
+      if (!rect) return;
       const w = box.offsetWidth;
       const hgt = box.offsetHeight;
       let top = rect.bottom + 10;
       if (top + hgt > window.innerHeight - 12) top = Math.max(12, rect.top - hgt - 10);
-      const left = Math.min(Math.max(12, rect.left), window.innerWidth - w - 12);
+      const rawLeft = app.dir === "rtl" ? rect.right - w : rect.left;
+      const left = Math.min(Math.max(12, rawLeft), Math.max(12, window.innerWidth - w - 12));
       box.style.top = `${Math.round(top)}px`;
       box.style.left = `${Math.round(left)}px`;
     };
@@ -1335,8 +1915,16 @@ function createInline(app, getStudio) {
         done();
       }
     };
+    backdrop = h("div", {
+      class: "kcms-popover-backdrop",
+      onClick: (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        done();
+      },
+    });
     box.cleanup = () => {
-      el.classList.remove("kcms-editing-target");
+      if (el) el.classList.remove("kcms-editing-target");
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onScroll);
       box.removeEventListener("keydown", onEsc);
@@ -1344,7 +1932,7 @@ function createInline(app, getStudio) {
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onScroll);
     box.addEventListener("keydown", onEsc);
-    app.host.append(box);
+    app.host.append(backdrop, box);
     popover = box;
     place();
     raf(() => body.querySelector("input, textarea, select, button")?.focus());
@@ -1388,9 +1976,13 @@ function createStudio(app, opts = {}) {
   let previewTargetOrigin = null;
   let previewCrossOrigin = false;
   let previewFrame = null;
+  let previewUrlEl = null;
+  let previewHintEl = null;
   let previewReady = false;
   let previewTimer = 0;
+  let previewSlowTimer = 0;
   let onPreviewMessage = null;
+  let previewSelectedPage = null;
 
   const api = {
     isOpen: false,
@@ -1404,9 +1996,10 @@ function createStudio(app, opts = {}) {
 
   app.isStudioOpen = () => api.isOpen;
   app.onContextChanged = () => {
+    app.linkedPreview?.sync();
     if (!api.isOpen || !root) return;
     if (previewOpen) {
-      const next = resolvePreviewTarget();
+      const next = resolvePreviewTarget(previewSelectedPage);
       if (!next) closePreview();
       else if (next.url !== previewUrl) openPreview(next.url);
       else pushPreviewNow();
@@ -1414,15 +2007,57 @@ function createStudio(app, opts = {}) {
     renderAll();
   };
 
-  function resolvePreviewTarget() {
-    if (!session.draftId || typeof location === "undefined") return null;
-    const linked = session.draft?.code?.previewUrl ? sanitizePreviewUrl(session.draft.code.previewUrl) : null;
-    if (linked) {
+  function availablePreviewPages() {
+    const pages = [];
+    const seen = new Set();
+    const add = (p, label) => {
+      if (!p || typeof p !== "string") return;
+      const trimmed = p.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      pages.push({ page: trimmed, label: label || trimmed });
+    };
+    const fallback = config.siteUrl ?? "/";
+    for (const s of config.sections ?? []) {
+      if (s.page) add(s.page, `${labelOf(s.label, app.locale) || humanize(s.id)} (${s.page})`);
+    }
+    add(fallback, `${t("liveSite")} (${fallback})`);
+    return pages;
+  }
+
+  function activeSectionPage() {
+    if (route.kind === "section") {
+      const sec = (config.sections ?? []).find((s) => s.id === route.id);
+      if (sec?.page) return sec.page;
+    }
+    return config.siteUrl ?? "/";
+  }
+
+  function resolvePreviewTarget(pageOverride) {
+    if (config.previewMode || typeof location === "undefined") return null;
+    const linked = session.draftId && session.draft?.code?.previewUrl ? sanitizePreviewUrl(session.draft.code.previewUrl) : null;
+    if (linked && !pageOverride) {
       const targetOrigin = sanitizeOrigin(linked);
       if (targetOrigin) return { url: linked, targetOrigin, crossOrigin: targetOrigin !== location.origin };
     }
-    const base = new URL(config.siteUrl ?? "/", location.href).href;
-    const sameUrl = draftUrl(session.draftId, base, app.draftsCfg.param);
+    if (linked && pageOverride) {
+      const targetOrigin = sanitizeOrigin(linked);
+      if (targetOrigin) {
+        try {
+          const u = new URL(linked);
+          const p = new URL(pageOverride, location.href).pathname;
+          u.pathname = p;
+          const safe = sanitizePreviewUrl(u.href) ?? linked;
+          return { url: safe, targetOrigin, crossOrigin: targetOrigin !== location.origin };
+        } catch {
+          return { url: linked, targetOrigin, crossOrigin: targetOrigin !== location.origin };
+        }
+      }
+    }
+    const basePage = pageOverride ?? activeSectionPage();
+    const baseHref = new URL(basePage, location.href).href;
+    const withDraft = session.draftId ? draftUrl(session.draftId, baseHref, app.draftsCfg.param) : baseHref;
+    const sameUrl = withPreviewQuery(withDraft);
     return { url: sameUrl, targetOrigin: location.origin, crossOrigin: false };
   }
 
@@ -1466,6 +2101,10 @@ function createStudio(app, opts = {}) {
       clearTimeout(previewTimer);
       previewTimer = 0;
     }
+    if (previewSlowTimer) {
+      clearTimeout(previewSlowTimer);
+      previewSlowTimer = 0;
+    }
     if (onPreviewMessage && typeof window !== "undefined") {
       window.removeEventListener("message", onPreviewMessage);
     }
@@ -1475,8 +2114,12 @@ function createStudio(app, opts = {}) {
     previewTargetOrigin = null;
     previewCrossOrigin = false;
     previewFrame = null;
+    previewUrlEl = null;
+    previewHintEl = null;
     previewReady = false;
+    previewSelectedPage = null;
     if (bodyEl) bodyEl.classList.remove("is-preview-open");
+    if (root) root.classList.remove("is-preview-open");
     if (previewHost) {
       previewHost.hidden = true;
       previewHost.replaceChildren();
@@ -1495,15 +2138,18 @@ function createStudio(app, opts = {}) {
       url = safe;
       targetOrigin = sanitizeOrigin(safe);
       crossOrigin = Boolean(targetOrigin && typeof location !== "undefined" && targetOrigin !== location.origin);
+      if (!crossOrigin) url = withPreviewQuery(url);
     } else {
-      const resolved = resolvePreviewTarget();
+      const resolved = resolvePreviewTarget(previewSelectedPage);
       if (!resolved) return;
       url = resolved.url;
       targetOrigin = resolved.targetOrigin;
       crossOrigin = resolved.crossOrigin;
     }
     if (!targetOrigin) return;
+    const preservedPage = previewSelectedPage;
     closePreview();
+    previewSelectedPage = preservedPage;
     previewOpen = true;
     previewUrl = url;
     previewTargetOrigin = targetOrigin;
@@ -1517,11 +2163,39 @@ function createStudio(app, opts = {}) {
     });
     previewFrame = iframe;
 
+    const cleanDisplayUrl = (() => {
+      try {
+        const u = new URL(url);
+        u.searchParams.delete("kcms_preview");
+        return crossOrigin ? u.href : `${u.pathname}${u.search}`;
+      } catch {
+        return url;
+      }
+    })();
+
+    previewUrlEl = h("span", { class: "kcms-preview-url", text: cleanDisplayUrl, dir: "ltr", title: cleanDisplayUrl });
+    previewHintEl = h(
+      "div",
+      { class: "kcms-preview-hint", hidden: true, role: "status" },
+      h("span", { text: t("previewSlowHint") }),
+      h("a", { class: "kcms-btn kcms-btn-ghost", href: url, target: "_blank", rel: "noopener noreferrer" }, uiIcon("external", 14), h("span", { class: "kcms-btn-label", text: t("openPreviewDirectly") })),
+    );
+
     onPreviewMessage = (event) => {
       if (!event || event.origin !== previewTargetOrigin) return;
       if (!previewFrame || event.source !== previewFrame.contentWindow) return;
       if (isPlainObject(event.data) && event.data.type === "kcms:preview-ready") {
         previewReady = true;
+        if (previewSlowTimer) {
+          clearTimeout(previewSlowTimer);
+          previewSlowTimer = 0;
+        }
+        if (previewHintEl) previewHintEl.hidden = true;
+        if (typeof event.data.path === "string" && event.data.path && previewUrlEl) {
+          const shown = previewCrossOrigin ? `${previewTargetOrigin}${event.data.path}` : event.data.path;
+          previewUrlEl.textContent = shown;
+          previewUrlEl.title = shown;
+        }
         pushPreviewNow();
       }
     };
@@ -1530,24 +2204,87 @@ function createStudio(app, opts = {}) {
       if (!previewCrossOrigin) setTimeout(pushPreviewNow, 50);
     });
 
+    if (crossOrigin) {
+      previewSlowTimer = setTimeout(() => {
+        previewSlowTimer = 0;
+        if (!previewReady && previewHintEl) previewHintEl.hidden = false;
+      }, 4000);
+    }
+
+    const pages = availablePreviewPages();
+    const pageSelect =
+      pages.length >= 2
+        ? (() => {
+            const sel = h(
+              "select",
+              { class: "kcms-input kcms-select kcms-select-sm kcms-preview-page-select", attrs: { "aria-label": t("previewPage") } },
+              pages.map((p) =>
+                h("option", {
+                  value: p.page,
+                  selected: p.page === (previewSelectedPage ?? activeSectionPage()),
+                  text: p.label,
+                }),
+              ),
+            );
+            sel.addEventListener("change", () => {
+              previewSelectedPage = sel.value;
+              openPreview();
+            });
+            return sel;
+          })()
+        : null;
+
+    const externalHref = (() => {
+      try {
+        const u = new URL(url);
+        u.searchParams.delete("kcms_preview");
+        return u.href;
+      } catch {
+        return url;
+      }
+    })();
+
     const header = h(
       "div",
       { class: "kcms-preview-head" },
-      h("div", { class: "kcms-preview-meta" },
+      h(
+        "div",
+        { class: "kcms-preview-meta" },
         h("span", { class: ["kcms-preview-tag", crossOrigin && "is-cross"], text: crossOrigin ? t("crossOriginPreview") : t("livePreview") }),
-        h("span", { class: "kcms-preview-url", text: url, dir: "ltr", title: url })),
-      h("div", { class: "kcms-row-actions" },
+        pageSelect,
+        previewUrlEl,
+      ),
+      h(
+        "div",
+        { class: "kcms-row-actions" },
         btn(t("backToEditor"), () => closePreview(), { variant: "ghost", class: "kcms-preview-back-mobile" }),
-        btn(t("refresh"), () => {
-          previewReady = false;
-          iframe.src = url;
-        }, { icon: "refresh", iconOnly: true, variant: "quiet" }),
-        h("a", { class: "kcms-btn kcms-btn-quiet kcms-btn-icon", href: url, target: "_blank", rel: "noopener noreferrer", title: t("openInNewTab"), attrs: { "aria-label": t("openInNewTab") } }, uiIcon("external")),
-        btn(t("close"), () => closePreview(), { icon: "close", iconOnly: true, variant: "quiet" })),
+        btn(
+          t("refresh"),
+          () => {
+            previewReady = false;
+            iframe.src = url;
+          },
+          { icon: "refresh", iconOnly: true, variant: "quiet" },
+        ),
+        h(
+          "a",
+          {
+            class: "kcms-btn kcms-btn-quiet kcms-btn-icon",
+            href: externalHref,
+            target: "_blank",
+            rel: "noopener noreferrer",
+            title: t("openInNewTab"),
+            attrs: { "aria-label": t("openInNewTab") },
+          },
+          uiIcon("external"),
+        ),
+        btn(t("close"), () => closePreview(), { icon: "close", iconOnly: true, variant: "quiet" }),
+      ),
     );
-    previewHost.replaceChildren(header, iframe);
+    previewHost.replaceChildren(header, previewHintEl, iframe);
     previewHost.hidden = false;
     bodyEl.classList.add("is-preview-open");
+    root.classList.add("is-preview-open");
     renderHead();
   }
 
@@ -1560,7 +2297,11 @@ function createStudio(app, opts = {}) {
     bodyEl = h("div", { class: "kcms-studio-body" }, nav, pane, previewHost);
     root = h(
       "div",
-      { class: ["kcms-studio", container && "kcms-studio-page"], role: container ? "region" : "dialog", attrs: { "aria-modal": container ? undefined : "true", "aria-label": t("contentStudio") } },
+      {
+        class: ["kcms-studio", container && "kcms-studio-page"],
+        role: container ? "region" : "dialog",
+        attrs: { "aria-modal": container ? undefined : "true", "aria-label": t("contentStudio") },
+      },
       head,
       banners,
       bodyEl,
@@ -1570,9 +2311,12 @@ function createStudio(app, opts = {}) {
       overlay = h("div", { class: "kcms-studio-overlay", hidden: true }, root);
       app.host.append(overlay);
       overlay.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && !e.defaultPrevented && !app.host.querySelector(".kcms-dialog-overlay")) {
+        if (app.host.querySelector(".kcms-dialog-overlay")) return;
+        if (e.key === "Escape" && !e.defaultPrevented) {
           e.preventDefault();
           close();
+        } else if (e.key === "Tab") {
+          trapTab(root, e);
         }
       });
     }
@@ -1582,6 +2326,7 @@ function createStudio(app, opts = {}) {
     if (!root) build();
     if (o && Object.keys(o).length) route = routeFrom(o, config);
     api.isOpen = true;
+    if (typeof window !== "undefined") window.__kitshnCmsStudio = true;
     if (overlay) {
       overlay.hidden = false;
       document.documentElement.classList.add("kcms-studio-open");
@@ -1616,13 +2361,35 @@ function createStudio(app, opts = {}) {
     }
     closePreview();
     api.isOpen = false;
+    if (typeof window !== "undefined") delete window.__kitshnCmsStudio;
     overlay.hidden = true;
     document.documentElement.classList.remove("kcms-studio-open");
+    // Ensure URL, host DOM and linked redesign preview iframe match the latest state on close.
+    if (typeof history !== "undefined" && typeof history.replaceState === "function" && typeof location !== "undefined") {
+      history.replaceState(null, "", draftUrl(session.draftId, location.href, app.draftsCfg.param));
+    }
+    app.linkedPreview?.sync();
+    app.linkedPreview?.pushNow();
     app.refreshChrome();
+  }
+
+  function syncRouteHash(next) {
+    if (!container || typeof history === "undefined" || typeof history.replaceState !== "function" || typeof location === "undefined") return;
+    const hash =
+      next.kind === "drafts"
+        ? "#drafts"
+        : next.kind === "collection"
+          ? "#inbox"
+          : next.kind === "settings"
+            ? "#settings"
+            : "";
+    const target = `${location.pathname}${location.search}${hash}`;
+    if (target !== `${location.pathname}${location.search}${location.hash}`) history.replaceState(null, "", target);
   }
 
   function go(next) {
     route = next;
+    syncRouteHash(next);
     renderNav(true);
     renderPane();
     pane.scrollTop = 0;
@@ -1641,6 +2408,13 @@ function createStudio(app, opts = {}) {
     const dirty = Boolean(state && isDirty(state));
     const inDraft = Boolean(session.draftId);
     const draftTitle = session.draft?.title ?? session.draftId ?? "";
+    const draftCount = session.drafts.length;
+    const subCount = session.submissions.length;
+    const livePillText =
+      draftCount > 0
+        ? `${t("liveSite")} · ${draftCount === 1 ? t("draftCountOne") : t("draftsCount", { n: draftCount })}`
+        : t("liveSite");
+
     const contextBadge = app.draftsEnabled
       ? h(
           "button",
@@ -1648,15 +2422,20 @@ function createStudio(app, opts = {}) {
             type: "button",
             class: ["kcms-context-pill", inDraft ? "is-draft" : "is-live"],
             title: inDraft ? t("editingDraft", { title: draftTitle }) : t("editingLive"),
-            onClick: () => go({ kind: "drafts" }),
+            onClick: () => {
+              go({ kind: "drafts" });
+              session.refreshDrafts();
+            },
           },
           h("span", { class: "kcms-context-tag", text: inDraft ? t("draftBadge") : t("liveBadge") }),
-          h("span", { class: "kcms-context-name", text: inDraft ? draftTitle : t("liveSite") }),
+          h("span", { class: "kcms-context-name", text: inDraft ? draftTitle : livePillText }),
+          !inDraft && subCount > 0 && h("span", { class: "kcms-count", text: String(subCount) }),
+          h("span", { class: "kcms-context-chevron", text: "▾", attrs: { "aria-hidden": "true" } }),
         )
       : null;
 
     const previewBtn =
-      inDraft && !session.draftNotFound
+      !config.previewMode && !session.draftNotFound
         ? btn(previewOpen ? t("closePreview") : t("livePreview"), () => (previewOpen ? closePreview() : openPreview()), {
             variant: previewOpen ? "primary" : "ghost",
             icon: "eye",
@@ -1666,9 +2445,20 @@ function createStudio(app, opts = {}) {
     const primarySaveControls = inDraft
       ? dirty
         ? [btn(t("saveChanges"), () => app.openDraftSaveModal(), { variant: "primary", icon: "check", disabled: session.status.saving || session.status.conflict })]
-        : [btn(t("publishDraft"), () => app.publishDraftFlow(session.draftId), { variant: "primary", icon: "send", disabled: session.status.saving || session.draftNotFound || !(session.draft?.sectionIds?.length) })]
+        : [
+            btn(t("publishDraft"), () => app.publishDraftFlow(session.draftId), {
+              variant: "primary",
+              icon: "send",
+              disabled: session.status.saving || session.draftNotFound || !(session.draft?.sectionIds?.length),
+            }),
+          ]
       : [
-          app.draftsEnabled && btn(t("saveAsNewDraft"), () => app.openNewDraftModal({ mode: "save-from-live" }), { variant: "ghost", icon: "draft", disabled: !dirty || session.status.saving, class: "kcms-hide-sm" }),
+          app.draftsEnabled &&
+            btn(t("saveAsNewDraft"), () => app.openNewDraftModal({ mode: "save-from-live" }), {
+              variant: "ghost",
+              icon: "draft",
+              disabled: !dirty || session.status.saving,
+            }),
           btn(t("publishLive"), () => app.save(), { variant: "primary", icon: "check", disabled: !dirty || session.status.saving || session.status.conflict }),
         ];
 
@@ -1677,20 +2467,26 @@ function createStudio(app, opts = {}) {
       : config.siteUrl ?? "/";
 
     head.replaceChildren(
-      h("div", { class: "kcms-studio-title" },
-        config.siteName && h("strong", { text: config.siteName }),
-        h("span", { text: t("contentStudio") })),
+      h("div", { class: "kcms-studio-title" }, config.siteName && h("strong", { text: config.siteName }), h("span", { text: t("contentStudio") })),
       contextBadge,
       h("div", { class: ["kcms-studio-status", `is-${st.kind}`], attrs: { "aria-live": "polite" } }, h("span", { class: "kcms-dot" }), h("span", { text: st.text })),
-      h("div", { class: "kcms-studio-actions" },
+      h(
+        "div",
+        { class: "kcms-studio-actions" },
         previewBtn,
         btn(t("undo"), () => session.undo(), { icon: "undo", iconOnly: true, class: "kcms-flip-rtl", disabled: !state || !canUndo(state) }),
         btn(t("redo"), () => session.redo(), { icon: "redo", iconOnly: true, class: "kcms-flip-rtl", disabled: !state || !canRedo(state) }),
-        btn(t("discard"), () => app.confirmDiscard(), { variant: "ghost", disabled: !dirty || session.status.saving, class: "kcms-hide-sm" }),
+        btn(t("discard"), () => app.confirmDiscard(), { variant: "ghost", disabled: !dirty || session.status.saving }),
         ...primarySaveControls,
         container
-          ? h("a", { class: "kcms-btn kcms-btn-ghost", href: siteLinkHref, title: config.siteName ?? "/" }, uiIcon("external"), h("span", { class: "kcms-btn-label kcms-hide-sm", text: config.siteName ?? "Site" }))
-          : btn(t("close"), () => close(), { icon: "close", iconOnly: true, variant: "quiet" })),
+          ? h(
+              "a",
+              { class: "kcms-btn kcms-btn-ghost", href: siteLinkHref, title: config.siteName ?? "/" },
+              uiIcon("external"),
+              h("span", { class: "kcms-btn-label kcms-hide-sm", text: config.siteName ?? "Site" }),
+            )
+          : btn(t("close"), () => close(), { icon: "close", iconOnly: true, variant: "quiet" }),
+      ),
     );
     banners.replaceChildren(...renderBanners(app));
   }
@@ -1710,8 +2506,12 @@ function createStudio(app, opts = {}) {
     if (!force && signature === navSignature) return;
     navSignature = signature;
     const item = (label, active, onClick, extra) =>
-      h("button", { type: "button", class: ["kcms-nav-item", active && "is-active"], attrs: { "aria-current": active ? "page" : undefined }, onClick },
-        h("span", { class: "kcms-nav-label", text: label }), extra);
+      h(
+        "button",
+        { type: "button", class: ["kcms-nav-item", active && "is-active"], attrs: { "aria-current": active ? "page" : undefined }, onClick },
+        h("span", { class: "kcms-nav-label", text: label }),
+        extra,
+      );
     const sections = (config.sections ?? []).map((s) =>
       item(
         labelOf(s.label, app.locale) || humanize(s.id),
@@ -1731,26 +2531,34 @@ function createStudio(app, opts = {}) {
       ),
     );
     const draftsBadgeCount = session.submissions.length;
-    nav.replaceChildren(
-      sections.length && h("div", { class: "kcms-nav-group" }, h("div", { class: "kcms-nav-heading", text: t("sections") }), sections),
-      app.draftsEnabled && h("div", { class: "kcms-nav-group" },
-        h("div", { class: "kcms-nav-heading", text: t("drafts") }),
-        item(
-          t("drafts"),
-          route.kind === "drafts",
-          () => {
-            go({ kind: "drafts" });
-            session.refreshDrafts();
-          },
-          draftsBadgeCount > 0
-            ? h("span", { class: "kcms-count", text: String(draftsBadgeCount) })
-            : session.drafts.length > 0
-              ? h("span", { class: "kcms-pill-count", text: String(session.drafts.length) })
-              : null,
-        )),
+    const metaGroups = h(
+      "div",
+      { class: "kcms-nav-meta" },
+      app.draftsEnabled &&
+        h(
+          "div",
+          { class: "kcms-nav-group" },
+          h("div", { class: "kcms-nav-heading", text: t("drafts") }),
+          item(
+            t("drafts"),
+            route.kind === "drafts",
+            () => {
+              go({ kind: "drafts" });
+              session.refreshDrafts();
+            },
+            draftsBadgeCount > 0
+              ? h("span", { class: "kcms-count", text: String(draftsBadgeCount) })
+              : session.drafts.length > 0
+                ? h("span", { class: "kcms-pill-count", text: String(session.drafts.length) })
+                : null,
+          ),
+        ),
       cols.length && h("div", { class: "kcms-nav-group" }, h("div", { class: "kcms-nav-heading", text: t("collections") }), cols),
-      h("div", { class: "kcms-nav-group kcms-nav-end" },
-        item(t("settings"), route.kind === "settings", () => go({ kind: "settings" }))),
+      h("div", { class: "kcms-nav-group kcms-nav-end" }, item(t("settings"), route.kind === "settings", () => go({ kind: "settings" }))),
+    );
+    nav.replaceChildren(
+      sections.length && h("div", { class: "kcms-nav-group kcms-nav-sections-group" }, h("div", { class: "kcms-nav-heading", text: t("sections") }), sections),
+      metaGroups,
     );
   }
 
@@ -1772,20 +2580,35 @@ function createStudio(app, opts = {}) {
     const ctx = session.fieldContext(sectionId, ui, app.host);
     const label = app.sectionLabel(sectionId);
     const canReset = !config.authoritative && (session.hasOverride(sectionId) || (session.state && dirtySections(session.state).includes(sectionId)));
-    const header = h("div", { class: "kcms-pane-head" },
-      h("div", {},
-        h("h2", { class: "kcms-pane-title", text: label }),
-        section?.description && h("p", { class: "kcms-help", text: labelOf(section.description, app.locale) })),
-      h("div", { class: "kcms-row-actions" },
-        section?.page && section.page !== location.pathname && h("a", { class: "kcms-btn kcms-btn-ghost", href: section.page }, uiIcon("external"), h("span", { class: "kcms-btn-label", text: t("viewOnPage") })),
-        canReset && btn(t("resetSection"), async () => {
-          const ok = await confirmDialog(app.host, {
-            message: t("resetSectionConfirm", { name: label }),
-            cancelLabel: t("cancel"),
-            choices: [{ label: t("resetSection"), value: true, variant: "danger" }],
-          });
-          if (ok) session.resetSection(sectionId);
-        }, { variant: "ghost", icon: "refresh" })));
+    const pageHref =
+      section?.page && section.page !== location.pathname
+        ? session.draftId && !session.draftNotFound
+          ? draftUrl(session.draftId, section.page, app.draftsCfg.param)
+          : section.page
+        : null;
+    const header = h(
+      "div",
+      { class: "kcms-pane-head" },
+      h("div", {}, h("h2", { class: "kcms-pane-title", text: label }), section?.description && h("p", { class: "kcms-help", text: labelOf(section.description, app.locale) })),
+      h(
+        "div",
+        { class: "kcms-row-actions" },
+        pageHref && h("a", { class: "kcms-btn kcms-btn-ghost", href: pageHref }, uiIcon("external"), h("span", { class: "kcms-btn-label", text: t("viewOnPage") })),
+        canReset &&
+          btn(
+            t("resetSection"),
+            async () => {
+              const ok = await confirmDialog(app.host, {
+                message: t("resetSectionConfirm", { name: label }),
+                cancelLabel: t("cancel"),
+                choices: [{ label: t("resetSection"), value: true, variant: "danger" }],
+              });
+              if (ok) session.resetSection(sectionId);
+            },
+            { variant: "ghost", icon: "refresh" },
+          ),
+      ),
+    );
     if (focus) {
       let field = null;
       try {
@@ -1796,22 +2619,27 @@ function createStudio(app, opts = {}) {
       const value = ctx.get(focus);
       if (!field || field.type === "object") field = inferField(value, Array.isArray(value) ? "gallery" : isPlainObject(value) && "src" in value ? "image" : "text");
       const fieldName = labelOf(field.label, app.locale) || humanize(lastKey(focus));
-      return h("div", { class: "kcms-pane-inner" },
+      return h(
+        "div",
+        { class: "kcms-pane-inner" },
         header,
-        h("div", { class: "kcms-focus-bar" },
+        h(
+          "div",
+          { class: "kcms-focus-bar" },
           h("span", { class: "kcms-crumb", text: `${label} › ${fieldName}` }),
-          btn(t("showFullSection"), () => go({ kind: "section", id: sectionId, focus: null }), { variant: "quiet" })),
-        renderField(ctx, { ...field, label: fieldName }, focus));
+          btn(t("showFullSection"), () => go({ kind: "section", id: sectionId, focus: null }), { variant: "quiet" }),
+        ),
+        renderField(ctx, { ...field, label: fieldName }, focus),
+      );
     }
-    if (!section)
-      return h("div", { class: "kcms-pane-inner" }, header, h("p", { class: "kcms-empty", text: t("noItems") }));
+    if (!section) return h("div", { class: "kcms-pane-inner" }, header, h("p", { class: "kcms-empty", text: t("noItems") }));
     return h("div", { class: "kcms-pane-inner" }, header, renderFields(ctx, section.fields ?? [], ""));
   }
 
   // ----- Drafts & Agent Submissions
 
   function draftsPane() {
-    const dateFmt = new Intl.DateTimeFormat(app.locale === "he" ? "he-IL" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
+    const dateFmt = new Intl.DateTimeFormat(intlLocale(app.locale), { dateStyle: "medium", timeStyle: "short" });
     const liveRev = session.meta?.manifestRevision ?? null;
     const inDraft = Boolean(session.draftId);
     const activeTitle = session.draft?.title ?? session.draftId ?? "";
@@ -1819,33 +2647,60 @@ function createStudio(app, opts = {}) {
     const contextCard = h(
       "div",
       { class: ["kcms-card", "kcms-draft-context", inDraft ? "is-draft" : "is-live"] },
-      h("div", { class: "kcms-draft-card-head" },
-        h("div", {},
+      h(
+        "div",
+        { class: "kcms-draft-card-head" },
+        h(
+          "div",
+          {},
           h("span", { class: ["kcms-context-tag", inDraft ? "is-draft" : "is-live"], text: inDraft ? t("draftBadge") : t("liveBadge") }),
-          h("strong", { class: "kcms-draft-card-title", text: inDraft ? t("editingDraft", { title: activeTitle }) : t("editingLive") })),
-        inDraft && h("div", { class: "kcms-row-actions kcms-wrap" },
-          btn(t("livePreview"), () => openPreview(), { variant: "ghost", icon: "eye" }),
-          btn(t("switchToLive"), () => app.switchContext(null), { variant: "ghost" }))),
+          h("strong", { class: "kcms-draft-card-title", text: inDraft ? t("editingDraft", { title: activeTitle }) : t("editingLive") }),
+        ),
+        inDraft &&
+          h(
+            "div",
+            { class: "kcms-row-actions kcms-wrap" },
+            btn(t("livePreview"), () => openPreview(), { variant: "ghost", icon: "eye" }),
+            btn(t("switchToLive"), () => app.switchContext(null), { variant: "ghost" }),
+          ),
+      ),
     );
+
+    const errorBanner = session.draftsError
+      ? h(
+          "div",
+          { class: "kcms-banner kcms-banner-error kcms-card", role: "alert" },
+          h("span", { text: t("draftsLoadFailed", { message: session.draftsError }) }),
+          btn(t("retry"), () => session.refreshDrafts().then(() => renderPane()), { variant: "ghost", icon: "refresh" }),
+        )
+      : null;
 
     const draftCards = session.drafts.map((d) => {
       const isActive = session.draftId === d.id;
-      const isStale = Boolean(d.baseRevision && liveRev && d.baseRevision !== liveRev);
+      const isStale = Boolean(liveRev && d.baseRevision !== liveRev);
       const updated = d.updatedAt ? dateFmt.format(new Date(d.updatedAt)) : "";
       const prMeta = [];
       if (d.code?.pullRequest) prMeta.push(t("linkedPr", { n: d.code.pullRequest }));
       if (d.code?.branch) prMeta.push(d.code.branch);
       if (d.code?.previewUrl) prMeta.push(d.code.previewUrl);
+      const canPublishCard = !session.status.saving && d.sectionIds.length > 0;
 
       return h(
         "div",
         { class: ["kcms-card", "kcms-draft-card", isActive && "is-active"], role: "article", dataset: { draftId: d.id } },
-        h("div", { class: "kcms-draft-card-head" },
-          h("div", { class: "kcms-draft-card-meta" },
+        h(
+          "div",
+          { class: "kcms-draft-card-head" },
+          h(
+            "div",
+            { class: "kcms-draft-card-meta" },
             h("strong", { class: "kcms-draft-card-title", text: d.title }),
             h("span", { class: "kcms-draft-slug", text: `?${app.draftsCfg.param}=${d.id}`, dir: "ltr" }),
-            updated && h("time", { class: "kcms-help", text: updated })),
-          h("div", { class: "kcms-draft-tags" },
+            updated && h("time", { class: "kcms-help", text: updated }),
+          ),
+          h(
+            "div",
+            { class: "kcms-draft-tags" },
             isActive && h("span", { class: "kcms-draft-tag is-active", text: t("currentlyEditing") }),
             isStale && h("span", { class: "kcms-draft-tag is-warn", text: t("draftStaleNotice") }),
             h("span", {
@@ -1856,43 +2711,64 @@ function createStudio(app, opts = {}) {
                   : d.sectionIds.length > 1
                     ? t("draftModifiedSections", { n: d.sectionIds.length })
                     : t("draftNoSections"),
-            }))),
-        d.sectionIds.length > 0 && h("div", { class: "kcms-draft-sections" },
-          d.sectionIds.map((id) => h("span", { class: "kcms-section-chip", text: app.sectionLabel(id) }))),
+            }),
+          ),
+        ),
+        d.sectionIds.length > 0 && h("div", { class: "kcms-draft-sections" }, d.sectionIds.map((id) => h("span", { class: "kcms-section-chip", text: app.sectionLabel(id) }))),
         prMeta.length > 0 && h("p", { class: "kcms-help kcms-draft-pr", text: prMeta.join(" · "), dir: "ltr" }),
-        h("div", { class: "kcms-row-actions kcms-wrap kcms-draft-actions" },
-          !isActive && btn(t("editInStudio"), async () => {
-            const ok = await app.switchContext(d.id);
-            if (ok && config.sections?.[0]) go({ kind: "section", id: config.sections[0].id, focus: null });
-          }, { variant: "primary", icon: "pencil" }),
-          btn(d.code?.previewUrl ? t("openRedesignPreview") : t("livePreview"), async () => {
-            if (session.draftId !== d.id) {
-              const ok = await app.switchContext(d.id);
-              if (!ok) return;
-            }
-            if (config.sections?.[0]) go({ kind: "section", id: config.sections[0].id, focus: null });
-            openPreview(d.code?.previewUrl ?? undefined);
-          }, { variant: "ghost", icon: "eye" }),
+        h(
+          "div",
+          { class: "kcms-row-actions kcms-wrap kcms-draft-actions" },
+          !isActive &&
+            btn(
+              t("editInStudio"),
+              async () => {
+                const ok = await app.switchContext(d.id);
+                if (ok && config.sections?.[0]) go({ kind: "section", id: config.sections[0].id, focus: null });
+              },
+              { variant: "primary", icon: "pencil" },
+            ),
+          btn(
+            d.code?.previewUrl ? t("openRedesignPreview") : t("livePreview"),
+            async () => {
+              if (session.draftId !== d.id) {
+                const ok = await app.switchContext(d.id);
+                if (!ok) return;
+              }
+              if (config.sections?.[0]) go({ kind: "section", id: config.sections[0].id, focus: null });
+              openPreview(d.code?.previewUrl ?? undefined);
+            },
+            { variant: "ghost", icon: "eye" },
+          ),
           btn(t("copyShareLink"), () => app.copyDraftLink(d.id), { variant: "ghost", icon: "link" }),
           btn(t("editDraftDetails"), () => app.openNewDraftModal({ mode: "edit", draft: d }), { variant: "ghost", icon: "branch" }),
-          btn(t("publishDraft"), () => app.publishDraftFlow(d.id), { variant: "ghost", icon: "send", disabled: session.status.saving }),
-          btn(t("delete"), async () => {
-            const ok = await confirmDialog(app.host, {
-              message: t("deleteDraftConfirm", { title: d.title }),
-              cancelLabel: t("cancel"),
-              choices: [{ label: t("delete"), value: true, variant: "danger" }],
-            });
-            if (!ok) return;
-            try {
-              await deleteDraft(config, d.id);
-              if (session.draftId === d.id) await app.switchContext(null);
-              else await session.refreshDrafts();
-              toast(app.host, t("draftDeleted"), "success");
-              renderAll();
-            } catch (error) {
-              toast(app.host, error?.message ?? String(error), "error", 6000);
-            }
-          }, { variant: "danger", icon: "trash" })),
+          btn(t("publishDraft"), () => app.publishDraftFlow(d.id), { variant: "ghost", icon: "send", disabled: !canPublishCard }),
+          btn(
+            t("delete"),
+            async () => {
+              const ok = await confirmDialog(app.host, {
+                message: t("deleteDraftConfirm", { title: d.title }),
+                cancelLabel: t("cancel"),
+                choices: [{ label: t("delete"), value: true, variant: "danger" }],
+              });
+              if (!ok) return;
+              try {
+                await deleteDraft(config, d.id);
+                if (session.draftId === d.id) {
+                  session.discard();
+                  await app.switchContext(null);
+                } else {
+                  await session.refreshDrafts();
+                }
+                toast(app.host, t("draftDeleted"), "success");
+                renderAll();
+              } catch (error) {
+                toast(app.host, error?.message ?? String(error), "error", 6000);
+              }
+            },
+            { variant: "danger", icon: "trash" },
+          ),
+        ),
       );
     });
 
@@ -1901,58 +2777,83 @@ function createStudio(app, opts = {}) {
       return h(
         "div",
         { class: "kcms-card kcms-submission-card", role: "article", dataset: { submissionRowId: sub.rowId } },
-        h("div", { class: "kcms-draft-card-head" },
-          h("div", { class: "kcms-draft-card-meta" },
+        h(
+          "div",
+          { class: "kcms-draft-card-head" },
+          h(
+            "div",
+            { class: "kcms-draft-card-meta" },
             h("strong", { class: "kcms-draft-card-title", text: sub.title }),
             h("span", { class: "kcms-draft-slug", text: t("submissionForDraft", { id: sub.draftId }) }),
-            created && h("time", { class: "kcms-help", text: created })),
-          h("div", { class: "kcms-row-actions" },
-            btn(t("applySubmission"), async () => {
-              try {
-                const res = await applySubmission(config, sub.rowId);
-                toast(app.host, t("submissionApplied", { id: res.draftId }), "success");
-                if (session.draftId === res.draftId) await session.reload();
-                await session.refreshDrafts();
-                renderAll();
-              } catch (error) {
-                toast(app.host, t("submissionFailed", { message: error?.message ?? String(error) }), "error", 6000);
-              }
-            }, { variant: "primary", icon: "check" }),
-            btn(t("dismissSubmission"), async () => {
-              const ok = await confirmDialog(app.host, {
-                message: t("dismissSubmissionConfirm"),
-                cancelLabel: t("cancel"),
-                choices: [{ label: t("dismissSubmission"), value: true, variant: "danger" }],
-              });
-              if (!ok) return;
-              try {
-                await dismissSubmission(config, sub.rowId);
-                await session.refreshDrafts();
-                toast(app.host, t("submissionDismissed"), "info");
-                renderAll();
-              } catch (error) {
-                toast(app.host, error?.message ?? String(error), "error", 6000);
-              }
-            }, { variant: "ghost", icon: "trash" }))),
+            created && h("time", { class: "kcms-help", text: created }),
+          ),
+          h(
+            "div",
+            { class: "kcms-row-actions" },
+            btn(
+              t("applySubmission"),
+              async () => {
+                if (session.draftId === sub.draftId && session.state && isDirty(session.state)) {
+                  const ok = await app.confirmDiscard();
+                  if (!ok) return;
+                }
+                try {
+                  const res = await applySubmission(config, sub.rowId);
+                  toast(app.host, t("submissionApplied", { id: res.draftId }), "success");
+                  if (session.draftId === res.draftId) await session.reload();
+                  await session.refreshDrafts();
+                  renderAll();
+                } catch (error) {
+                  toast(app.host, t("submissionFailed", { message: error?.message ?? String(error) }), "error", 6000);
+                }
+              },
+              { variant: "primary", icon: "check" },
+            ),
+            btn(
+              t("dismissSubmission"),
+              async () => {
+                const ok = await confirmDialog(app.host, {
+                  message: t("dismissSubmissionConfirm"),
+                  cancelLabel: t("cancel"),
+                  choices: [{ label: t("dismissSubmission"), value: true, variant: "danger" }],
+                });
+                if (!ok) return;
+                try {
+                  await dismissSubmission(config, sub.rowId);
+                  await session.refreshDrafts();
+                  toast(app.host, t("submissionDismissed"), "info");
+                  renderAll();
+                } catch (error) {
+                  toast(app.host, error?.message ?? String(error), "error", 6000);
+                }
+              },
+              { variant: "ghost", icon: "trash" },
+            ),
+          ),
+        ),
         sub.note && h("p", { class: "kcms-submission-note", text: sub.note }),
-        h("div", { class: "kcms-draft-sections" },
-          sub.sectionIds.map((id) => h("span", { class: "kcms-section-chip", text: app.sectionLabel(id) }))),
+        h("div", { class: "kcms-draft-sections" }, sub.sectionIds.map((id) => h("span", { class: "kcms-section-chip", text: app.sectionLabel(id) }))),
       );
     });
 
     return h(
       "div",
       { class: "kcms-pane-inner" },
-      h("div", { class: "kcms-pane-head" },
+      h(
+        "div",
+        { class: "kcms-pane-head" },
         h("h2", { class: "kcms-pane-title", text: t("drafts") }),
-        h("div", { class: "kcms-row-actions" },
+        h(
+          "div",
+          { class: "kcms-row-actions" },
           btn(t("refresh"), () => session.refreshDrafts().then(() => renderPane()), { icon: "refresh", variant: "ghost" }),
-          btn(t("newDraft"), () => app.openNewDraftModal({ mode: "create" }), { icon: "plus", variant: "primary" }))),
+          btn(t("newDraft"), () => app.openNewDraftModal({ mode: "create" }), { icon: "plus", variant: "primary" }),
+        ),
+      ),
+      errorBanner,
       contextCard,
-      submissionCards.length > 0 && h("div", { class: "kcms-submissions-group" },
-        h("h3", { class: "kcms-section-subheading", text: t("agentSubmissions") }),
-        submissionCards),
-      draftCards.length > 0 ? draftCards : h("p", { class: "kcms-empty", text: t("noDrafts") }),
+      submissionCards.length > 0 && h("div", { class: "kcms-submissions-group" }, h("h3", { class: "kcms-section-subheading", text: t("agentSubmissions") }), submissionCards),
+      draftCards.length > 0 ? draftCards : !session.draftsError && h("p", { class: "kcms-empty", text: t("noDrafts") }),
     );
   }
 
@@ -1991,34 +2892,57 @@ function createStudio(app, opts = {}) {
     if (!st.loaded && !st.loading && !st.error) queueMicrotask(() => loadRows(col));
     const counts = countByStatus(st.rows, col);
     const filtered = filterRows(st.rows, { status: st.status, query: st.query }, col);
+    const rowsEl = h("div", { class: "kcms-rows" }, rowCards(col, filtered));
+    const emptyEl = h("p", {
+      class: "kcms-empty",
+      hidden: st.loading || !st.loaded || filtered.length > 0,
+      text: st.rows.length ? t("noResults") : t("inboxEmpty"),
+    });
     const search = h("input", { class: "kcms-input kcms-search", type: "search", value: st.query, placeholder: t("search"), attrs: { "aria-label": t("search") } });
     search.addEventListener("input", () => {
       st.query = search.value;
-      const list = pane.querySelector(".kcms-rows");
-      list.replaceChildren(...rowCards(col, filterRows(st.rows, { status: st.status, query: st.query }, col)));
+      const nextFiltered = filterRows(st.rows, { status: st.status, query: st.query }, col);
+      rowsEl.replaceChildren(...rowCards(col, nextFiltered));
+      emptyEl.hidden = st.loading || !st.loaded || nextFiltered.length > 0;
+      emptyEl.textContent = st.rows.length ? t("noResults") : t("inboxEmpty");
     });
-    const pills = h("div", { class: "kcms-pills", role: "tablist" },
+    const pills = h(
+      "div",
+      { class: "kcms-pills", role: "tablist" },
       ["all", ...statusesOf(col)].map((s) =>
-        h("button", {
-          type: "button",
-          role: "tab",
-          class: "kcms-pill",
-          attrs: { "aria-selected": String(st.status === s) },
-          onClick: () => {
-            st.status = s;
-            renderPane();
+        h(
+          "button",
+          {
+            type: "button",
+            role: "tab",
+            class: "kcms-pill",
+            attrs: { "aria-selected": String(st.status === s) },
+            onClick: () => {
+              st.status = s;
+              renderPane();
+            },
           },
-        }, h("span", { text: s === "all" ? t("all") : statusLabel(s) }), h("span", { class: "kcms-pill-count", text: String(counts[s] ?? 0) }))));
-    return h("div", { class: "kcms-pane-inner" },
-      h("div", { class: "kcms-pane-head" },
+          h("span", { text: s === "all" ? t("all") : statusLabel(s) }),
+          h("span", { class: "kcms-pill-count", text: String(counts[s] ?? 0) }),
+        ),
+      ),
+    );
+    return h(
+      "div",
+      { class: "kcms-pane-inner" },
+      h(
+        "div",
+        { class: "kcms-pane-head" },
         h("h2", { class: "kcms-pane-title", text: labelOf(col.label, app.locale) || humanize(col.name) }),
-        btn(t("refresh"), () => loadRows(col), { icon: "refresh", variant: "ghost", disabled: st.loading })),
+        btn(t("refresh"), () => loadRows(col), { icon: "refresh", variant: "ghost", disabled: st.loading }),
+      ),
       h("div", { class: "kcms-inbox-filters" }, search, pills),
       st.error && h("div", { class: "kcms-banner kcms-banner-error", role: "alert", text: st.error }),
       st.loading && !st.rows.length && h("p", { class: "kcms-empty", text: t("loading") }),
-      h("div", { class: "kcms-rows" }, rowCards(col, filtered)),
-      !st.loading && st.loaded && !filtered.length && h("p", { class: "kcms-empty", text: st.rows.length ? t("noResults") : t("inboxEmpty") }),
-      st.cursor && btn(t("loadMore"), () => loadRows(col, true), { variant: "ghost", disabled: st.loading }));
+      rowsEl,
+      emptyEl,
+      st.cursor && btn(t("loadMore"), () => loadRows(col, true), { variant: "ghost", disabled: st.loading }),
+    );
   }
 
   const statusLabel = (s) => {
@@ -2029,7 +2953,7 @@ function createStudio(app, opts = {}) {
 
   function rowCards(col, rows) {
     const st = inboxState(col.name);
-    const dateFmt = new Intl.DateTimeFormat(app.locale === "he" ? "he-IL" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
+    const dateFmt = new Intl.DateTimeFormat(intlLocale(app.locale), { dateStyle: "medium", timeStyle: "short" });
     return rows.map((row) => {
       const status = rowStatus(row, col);
       const name = contactOf(row, col, "name");
@@ -2042,8 +2966,11 @@ function createStudio(app, opts = {}) {
         renderPane();
         renderNav(true);
       };
-      const select = h("select", { class: "kcms-input kcms-select kcms-select-sm", attrs: { "aria-label": t("status") } },
-        statusesOf(col).map((s) => h("option", { value: s, selected: s === status, text: statusLabel(s) })));
+      const select = h(
+        "select",
+        { class: "kcms-input kcms-select kcms-select-sm", attrs: { "aria-label": t("status") } },
+        statusesOf(col).map((s) => h("option", { value: s, selected: s === status, text: statusLabel(s) })),
+      );
       select.addEventListener("change", async () => {
         select.disabled = true;
         try {
@@ -2054,65 +2981,102 @@ function createStudio(app, opts = {}) {
           loadRows(col);
         }
       });
-      const remove = btn(t("delete"), async () => {
-        const ok = await confirmDialog(app.host, { message: t("deleteRowConfirm"), cancelLabel: t("cancel"), choices: [{ label: t("delete"), value: true, variant: "danger" }] });
-        if (!ok) return;
-        try {
-          await deleteCollectionRow(col.name, row.id, cond);
-          st.rows = st.rows.filter((r) => r.id !== row.id);
-          app.setInboxCount(col.name, st.rows);
-          renderPane();
-          renderNav(true);
-        } catch (error) {
-          toast(app.host, error?.isConflict ? t("rowConflict") : error?.message ?? String(error), "error");
-          loadRows(col);
-        }
-      }, { icon: "trash", iconOnly: true, variant: "danger" });
+      const remove = btn(
+        t("delete"),
+        async () => {
+          const ok = await confirmDialog(app.host, {
+            message: t("deleteRowConfirm"),
+            cancelLabel: t("cancel"),
+            choices: [{ label: t("delete"), value: true, variant: "danger" }],
+          });
+          if (!ok) return;
+          try {
+            await deleteCollectionRow(col.name, row.id, cond);
+            st.rows = st.rows.filter((r) => r.id !== row.id);
+            app.setInboxCount(col.name, st.rows);
+            renderPane();
+            renderNav(true);
+          } catch (error) {
+            toast(app.host, error?.isConflict ? t("rowConflict") : error?.message ?? String(error), "error");
+            loadRows(col);
+          }
+        },
+        { icon: "trash", iconOnly: true, variant: "danger" },
+      );
       const subject = labelOf(col.replySubject, app.locale) || `Re: ${config.siteName ?? (typeof location !== "undefined" ? location.hostname : "")}`;
       const mail = email ? mailtoUrl(email, subject) : null;
       const wa = phone ? whatsappUrl(phone, undefined, config.phoneCountryCode) : null;
-      return h("div", { class: ["kcms-row-card", `is-${status}`], role: "article" },
-        h("div", { class: "kcms-row-head" },
-          h("div", { class: "kcms-row-who" },
+      return h(
+        "div",
+        { class: ["kcms-row-card", `is-${status}`], role: "article" },
+        h(
+          "div",
+          { class: "kcms-row-head" },
+          h(
+            "div",
+            { class: "kcms-row-who" },
             h("strong", { text: name ?? email ?? phone ?? row.id }),
-            h("time", { text: row.createdAt ? dateFmt.format(new Date(row.createdAt)) : "", attrs: { datetime: row.createdAt ? new Date(row.createdAt).toISOString() : undefined } })),
-          h("div", { class: "kcms-row-actions" }, select, remove)),
-        h("dl", { class: "kcms-row-fields" }, rowFields(row, col).map((f) => [
-          h("dt", { text: labelOf(f.label, app.locale) || (f.format === "items" ? t("items") : humanize(f.key)) }),
-          h("dd", {}, fieldValue(f, col)),
-        ])),
-        (mail || wa) && h("div", { class: "kcms-row-foot" },
-          mail && h("a", { class: "kcms-btn kcms-btn-ghost", href: mail }, uiIcon("mail"), h("span", { class: "kcms-btn-label", text: t("replyEmail") })),
-          wa && h("a", { class: "kcms-btn kcms-btn-ghost", href: wa, target: "_blank", rel: "noopener noreferrer" }, uiIcon("chat"), h("span", { class: "kcms-btn-label", text: t("replyWhatsApp") }))));
+            h("time", { text: row.createdAt ? dateFmt.format(new Date(row.createdAt)) : "", attrs: { datetime: row.createdAt ? new Date(row.createdAt).toISOString() : undefined } }),
+          ),
+          h("div", { class: "kcms-row-actions" }, select, remove),
+        ),
+        h(
+          "dl",
+          { class: "kcms-row-fields" },
+          rowFields(row, col).map((f) => [
+            h("dt", { text: labelOf(f.label, app.locale) || (f.format === "items" ? t("items") : humanize(f.key)) }),
+            h("dd", {}, fieldValue(f, dateFmt)),
+          ]),
+        ),
+        (mail || wa) &&
+          h(
+            "div",
+            { class: "kcms-row-foot" },
+            mail && h("a", { class: "kcms-btn kcms-btn-ghost", href: mail }, uiIcon("mail"), h("span", { class: "kcms-btn-label", text: t("replyEmail") })),
+            wa && h("a", { class: "kcms-btn kcms-btn-ghost", href: wa, target: "_blank", rel: "noopener noreferrer" }, uiIcon("chat"), h("span", { class: "kcms-btn-label", text: t("replyWhatsApp") })),
+          ),
+      );
     });
   }
 
-  function fieldValue(f, col) {
+  function fieldValue(f, dateFmt) {
     const v = f.value;
     if (f.format === "items") {
       const lines = parseItems(v);
       if (lines) {
         const total = itemsTotal(lines);
-        return h("table", { class: "kcms-items" },
+        return h(
+          "table",
+          { class: "kcms-items" },
           h("thead", {}, h("tr", {}, h("th", { text: "" }), h("th", { text: t("qty") }), h("th", { text: t("lineTotal") }))),
           h("tbody", {}, lines.map((l) => h("tr", {}, h("td", { text: l.name }), h("td", { text: String(l.qty) }), h("td", { text: l.total === null ? "" : formatMoney(l.total) })))),
-          total !== null && h("tfoot", {}, h("tr", {}, h("th", { text: t("orderTotal") }), h("td", { text: "" }), h("td", { text: formatMoney(total) }))));
+          total !== null && h("tfoot", {}, h("tr", {}, h("th", { text: t("orderTotal") }), h("td", { text: "" }), h("td", { text: formatMoney(total) }))),
+        );
+      }
+    }
+    if (f.format === "date") {
+      const d = typeof v === "number" || typeof v === "string" ? new Date(v) : null;
+      if (d && !Number.isNaN(d.getTime())) {
+        return h("time", { text: dateFmt.format(d), attrs: { datetime: d.toISOString() } });
       }
     }
     const text = typeof v === "string" ? v : JSON.stringify(v);
     if (f.format === "email" && mailtoUrl(text)) return h("a", { href: mailtoUrl(text), text, dir: "ltr" });
-    if (f.format === "phone") return h("a", { href: `tel:${text.replace(/[^\d+]/g, "")}`, text, dir: "ltr" });
+    if (f.format === "phone") {
+      const tel = text.replace(/[^\d+]/g, "");
+      if (/\d/.test(tel)) return h("a", { href: `tel:${tel}`, text, dir: "ltr" });
+    }
     return h("span", { class: f.format === "multiline" ? "kcms-multiline" : undefined, text, dir: "auto" });
   }
 
-  const formatMoney = (n) => new Intl.NumberFormat(app.locale === "he" ? "he-IL" : "en-GB", { maximumFractionDigits: 2 }).format(n);
+  const formatMoney = (n) => new Intl.NumberFormat(intlLocale(app.locale), { maximumFractionDigits: 2 }).format(n);
 
   // ----- Settings
 
   function settingsPane() {
     const meta = session.meta;
     const manifest = meta?.manifest;
-    const date = manifest?.updatedAt ? new Intl.DateTimeFormat(app.locale === "he" ? "he-IL" : "en-GB", { dateStyle: "medium", timeStyle: "short" }).format(new Date(manifest.updatedAt)) : "";
+    const date = manifest?.updatedAt ? new Intl.DateTimeFormat(intlLocale(app.locale), { dateStyle: "medium", timeStyle: "short" }).format(new Date(manifest.updatedAt)) : "";
     const importBackup = async () => {
       const [file] = await pickFiles({ accept: "application/json,.json" });
       if (!file) return;
@@ -2126,43 +3090,89 @@ function createStudio(app, opts = {}) {
       }
     };
     const resettable = config.authoritative ? [] : (config.sections ?? []).filter((s) => session.hasOverride(s.id));
-    const cleanBtn = btn(t("cleanUnusedUploads"), async () => {
-      cleanBtn.disabled = true;
-      const lbl = cleanBtn.querySelector(".kcms-btn-label");
-      if (lbl) lbl.textContent = t("scanningUploads");
-      try {
-        await app.cleanUnusedUploadsFlow();
-      } finally {
-        cleanBtn.disabled = false;
-        if (lbl) lbl.textContent = t("cleanUnusedUploads");
-      }
-    }, { icon: "trash", variant: "ghost" });
+    const mediaNote = h("p", { class: "kcms-help", hidden: true });
+    const cleanBtn = btn(
+      t("cleanUnusedUploads"),
+      async () => {
+        cleanBtn.disabled = true;
+        const lbl = cleanBtn.querySelector(".kcms-btn-label");
+        if (lbl) lbl.textContent = t("scanningUploads");
+        try {
+          const outcome = await app.cleanUnusedUploadsFlow();
+          if (outcome && outcome.supported === false) {
+            mediaNote.textContent = t("uploadsListUnsupported");
+            mediaNote.hidden = false;
+          }
+        } finally {
+          cleanBtn.disabled = false;
+          if (lbl) lbl.textContent = t("cleanUnusedUploads");
+        }
+      },
+      { icon: "trash", variant: "ghost" },
+    );
 
-    return h("div", { class: "kcms-pane-inner" },
+    return h(
+      "div",
+      { class: "kcms-pane-inner" },
       h("div", { class: "kcms-pane-head" }, h("h2", { class: "kcms-pane-title", text: t("settings") })),
-      h("div", { class: "kcms-card" },
+      h(
+        "div",
+        { class: "kcms-card" },
         h("p", { text: manifest && manifest.version ? t("publishedVersion", { version: manifest.version, date }) : t("neverPublished") }),
         config.authoritative && h("p", { class: "kcms-help", text: t("authoritativeNotice") }),
         app.me?.name && h("p", { class: "kcms-help", text: t("signedInAs", { name: app.me.name }) }),
-        h("p", { class: "kcms-help", text: t("keyboardHint") })),
-      h("div", { class: "kcms-card" },
+        h("p", { class: "kcms-help", text: t("keyboardHint") }),
+      ),
+      h(
+        "div",
+        { class: "kcms-card" },
         h("h3", { class: "kcms-card-title", text: t("backup") }),
-        h("div", { class: "kcms-row-actions kcms-wrap" },
+        h(
+          "div",
+          { class: "kcms-row-actions kcms-wrap" },
           btn(t("exportJson"), () => downloadJson(backupName(config, "backup"), createBackup(session.state.current, { siteName: config.siteName })), { icon: "download", variant: "ghost" }),
-          btn(t("importJson"), importBackup, { icon: "upload", variant: "ghost" }))),
-      h("div", { class: "kcms-card" },
+          btn(t("importJson"), importBackup, { icon: "upload", variant: "ghost" }),
+        ),
+      ),
+      h(
+        "div",
+        { class: "kcms-card" },
         h("h3", { class: "kcms-card-title", text: t("mediaCleanup") }),
-        h("div", { class: "kcms-row-actions kcms-wrap" }, cleanBtn)),
-      resettable.length > 0 && h("div", { class: "kcms-card" },
-        h("h3", { class: "kcms-card-title", text: t("resetSections") }),
-        h("ul", { class: "kcms-reset-list" }, resettable.map((s) => {
-          const label = labelOf(s.label, app.locale) || humanize(s.id);
-          return h("li", {}, h("span", { text: label }), btn(t("resetSection"), async () => {
-            const ok = await confirmDialog(app.host, { message: t("resetSectionConfirm", { name: label }), cancelLabel: t("cancel"), choices: [{ label: t("resetSection"), value: true, variant: "danger" }] });
-            if (ok) session.resetSection(s.id);
-          }, { variant: "ghost", icon: "refresh" }));
-        }))),
-      h("div", { class: "kcms-card" }, btn(t("signOut"), () => signOut(config, app.page ? config.siteUrl ?? "/" : publicPageHref()), { icon: "logout", variant: "ghost" })));
+        h("div", { class: "kcms-row-actions kcms-wrap" }, cleanBtn),
+        mediaNote,
+      ),
+      resettable.length > 0 &&
+        h(
+          "div",
+          { class: "kcms-card" },
+          h("h3", { class: "kcms-card-title", text: t("resetSections") }),
+          h(
+            "ul",
+            { class: "kcms-reset-list" },
+            resettable.map((s) => {
+              const label = labelOf(s.label, app.locale) || humanize(s.id);
+              return h(
+                "li",
+                {},
+                h("span", { text: label }),
+                btn(
+                  t("resetSection"),
+                  async () => {
+                    const ok = await confirmDialog(app.host, {
+                      message: t("resetSectionConfirm", { name: label }),
+                      cancelLabel: t("cancel"),
+                      choices: [{ label: t("resetSection"), value: true, variant: "danger" }],
+                    });
+                    if (ok) session.resetSection(s.id);
+                  },
+                  { variant: "ghost", icon: "refresh" },
+                ),
+              );
+            }),
+          ),
+        ),
+      h("div", { class: "kcms-card" }, btn(t("signOut"), () => signOut(config, app.page ? config.siteUrl ?? "/" : publicPageHref()), { icon: "logout", variant: "ghost" })),
+    );
   }
 
   session.subscribe((action) => {
@@ -2241,7 +3251,7 @@ function mountStandalonePreviewBanner(config, locale, t) {
   return host;
 }
 
-async function mountPublicDraftPill(config, locale, t, draftId, param) {
+async function mountPublicDraftExperience(config, locale, t, draftId, param) {
   const rt = globalThis.__kitshnCms;
   let draft = rt && rt.draftId === draftId ? rt.draft : null;
   let notFound = Boolean(rt && rt.draftId === draftId && rt.draftNotFound);
@@ -2254,16 +3264,38 @@ async function mountPublicDraftPill(config, locale, t, draftId, param) {
     }
   }
   const host = h("div", { class: "kcms-root", dir: config.dir ?? dirOf(locale), lang: locale });
+  const linkedUrl = !notFound && draft?.code?.previewUrl ? sanitizePreviewUrl(draft.code.previewUrl) : null;
   const pill = h(
     "div",
     { class: "kcms-public-pill kcms-public-draft-pill", role: "status" },
     h("span", { class: "kcms-draft-badge", text: t("draftBadge") }),
     h("span", { text: notFound ? t("draftNotFound", { id: draftId }) : t("draftPreviewPill", { title: draft.title }) }),
+    linkedUrl && h("a", { class: "kcms-public-pill-link", href: linkedUrl, target: "_blank", rel: "noopener noreferrer", text: t("openPreviewFull") }),
     h("a", { class: "kcms-public-pill-link", href: draftUrl(null, undefined, param), text: t("viewLiveSite") }),
   );
   host.append(pill);
   document.body.append(host);
-  return host;
+
+  let linkedPreview = null;
+  if (linkedUrl) {
+    const storeForPreview = rt && rt.draftId === draftId ? rt.store : mergeStore(config.defaults ?? {}, draft.sections ?? {});
+    linkedPreview = createLinkedDraftPreview({
+      host,
+      config,
+      t,
+      getDraft: () => draft,
+      getStore: () => globalThis.__kitshnCms?.store ?? storeForPreview,
+      getDraftId: () => draftId,
+    });
+    linkedPreview.sync();
+  }
+
+  return {
+    destroy() {
+      linkedPreview?.destroy();
+      host.remove();
+    },
+  };
 }
 
 /**
@@ -2274,10 +3306,11 @@ export async function initCmsEditor(config = {}) {
   warnSchema(config);
   const locale = resolveLocale(config.locale);
   const t = translator(locale, config.strings);
+  const anon = { available: false, signedIn: false, canView: true, canUse: false, canControl: false, name: null, principalId: null, level: null };
+
   if (config.previewMode) {
     const embedded = typeof window !== "undefined" && window.parent && window.parent !== window;
     const bannerHost = embedded ? null : mountStandalonePreviewBanner(config, locale, t);
-    const anon = { available: false, signedIn: false, canView: true, canUse: false, canControl: false, name: null, principalId: null, level: null };
     return {
       me: anon,
       canEdit: false,
@@ -2287,6 +3320,16 @@ export async function initCmsEditor(config = {}) {
       destroy() {
         bannerHost?.remove();
       },
+    };
+  }
+  if (isEmbeddedStudioPreview()) {
+    return {
+      me: anon,
+      canEdit: false,
+      session: null,
+      openStudio() {},
+      toggleEditMode() {},
+      destroy() {},
     };
   }
   let draftsCfg = { enabled: false, param: "draft", schemaVersion: 1 };
@@ -2300,8 +3343,8 @@ export async function initCmsEditor(config = {}) {
   const me = await getMe();
   if (!me.canControl) {
     if (me.available || config.alwaysShowLogin) renderLoginSlots(slots, me, t);
-    let publicPillHost = null;
-    if (activeDraftId) publicPillHost = await mountPublicDraftPill(config, locale, t, activeDraftId, draftsCfg.param);
+    let publicDraft = null;
+    if (activeDraftId) publicDraft = await mountPublicDraftExperience(config, locale, t, activeDraftId, draftsCfg.param);
     return {
       me,
       canEdit: false,
@@ -2309,7 +3352,7 @@ export async function initCmsEditor(config = {}) {
       openStudio() {},
       toggleEditMode() {},
       destroy() {
-        publicPillHost?.remove();
+        publicDraft?.destroy();
       },
     };
   }
@@ -2318,7 +3361,21 @@ export async function initCmsEditor(config = {}) {
   let studio = null;
   const inline = createInline(app, () => studio);
   studio = createStudio(app);
-  createDraftBanner(app, inline, studio);
+  app.linkedPreview = createLinkedDraftPreview({
+    host: app.host,
+    config,
+    t,
+    getDraft: () => {
+      const id = app.session.draftId;
+      if (!id) return null;
+      const rt = globalThis.__kitshnCms;
+      return app.session.draft ?? (rt && rt.draftId === id ? rt.draft : null);
+    },
+    getStore: () => app.session.state?.current ?? globalThis.__kitshnCms?.store ?? config.defaults ?? {},
+    getDraftId: () => app.session.draftId,
+    onRemotePick: (pick) => inline.openRemotePick(pick),
+  });
+  const draftBanner = createDraftBanner(app, studio);
   createToolbar(app, inline, studio);
   createSaveBar(app, inline, studio);
   for (const slot of slots)
@@ -2327,8 +3384,18 @@ export async function initCmsEditor(config = {}) {
     );
   const unbind = bindShortcuts(app, () => inline.on || studio.isOpen);
   app.refreshChrome();
+  app.linkedPreview.sync();
   app.loadInboxCounts();
-  if (app.draftsEnabled) app.session.refreshDrafts();
+  if (app.draftsEnabled) {
+    app.session.refreshDrafts();
+    // If ?draft=<slug> is active and hydrateCms didn't already populate the draft (e.g. editor initialized standalone), load it.
+    if (activeDraftId && !(globalThis.__kitshnCms?.draftId === activeDraftId && (globalThis.__kitshnCms.draft || globalThis.__kitshnCms.draftNotFound))) {
+      app.session.ensureLoaded().then(() => {
+        app.linkedPreview?.sync();
+        app.refreshChrome();
+      }).catch(() => {});
+    }
+  }
   const hash = typeof location !== "undefined" ? location.hash : "";
   if (hash === "#cms-studio") studio.open();
   else if (hash === "#cms-drafts" && app.draftsEnabled) studio.open({ drafts: true });
@@ -2342,8 +3409,12 @@ export async function initCmsEditor(config = {}) {
     toggleEditMode: (on) => inline.toggle(on),
     destroy() {
       studio.destroyPreview();
+      app.linkedPreview?.destroy();
+      draftBanner.destroy();
       unbind();
       inline.toggle(false);
+      app.session.destroy();
+      if (typeof window !== "undefined") delete window.__kitshnCmsStudio;
       app.host.remove();
     },
   };
@@ -2357,6 +3428,25 @@ export async function mountCmsStudio(container, config = {}) {
   container.classList.add("kcms-root", "kcms-root-page");
   container.setAttribute("dir", config.dir ?? dirOf(locale));
   container.setAttribute("lang", locale);
+  if (config.previewMode) {
+    const adminUrl = config.productionAdminUrl ? sanitizePreviewUrl(config.productionAdminUrl) ?? sanitizeUrl(config.productionAdminUrl) : null;
+    container.replaceChildren(
+      h(
+        "div",
+        { class: "kcms-gate" },
+        h("p", { text: t("previewModeBanner") }),
+        adminUrl &&
+          h(
+            "a",
+            { class: "kcms-btn kcms-btn-primary", href: adminUrl, target: "_blank", rel: "noopener noreferrer" },
+            uiIcon("external", 16),
+            h("span", { class: "kcms-btn-label", text: t("openLiveStudio") }),
+          ),
+      ),
+    );
+    const anon = { available: false, signedIn: false, canView: true, canUse: false, canControl: false, name: null, principalId: null, level: null };
+    return { me: anon, canEdit: false, session: null, openStudio() {}, destroy() { container.replaceChildren(); } };
+  }
   container.replaceChildren(h("div", { class: "kcms-gate" }, h("p", { text: t("loading") })));
   const me = await getMe();
   if (!me.available) {
@@ -2364,11 +3454,16 @@ export async function mountCmsStudio(container, config = {}) {
     return { me, canEdit: false, session: null, openStudio() {}, destroy() {} };
   }
   if (!me.canControl) {
-    container.replaceChildren(h("div", { class: "kcms-gate" },
-      uiIcon("lock", 28),
-      h("p", { text: me.signedIn ? t("signedInNoAccess", { name: me.name ?? "" }) : t("noAccess") }),
-      btn(t("signInToEdit"), () => login(), { variant: "primary" }),
-      me.signedIn && btn(t("signOut"), () => signOut(config, config.siteUrl ?? "/"), { variant: "ghost" })));
+    container.replaceChildren(
+      h(
+        "div",
+        { class: "kcms-gate" },
+        uiIcon("lock", 28),
+        h("p", { text: me.signedIn ? t("signedInNoAccess", { name: me.name ?? "" }) : t("noAccess") }),
+        btn(t("signInToEdit"), () => login(), { variant: "primary" }),
+        me.signedIn && btn(t("signOut"), () => signOut(config, config.siteUrl ?? "/"), { variant: "ghost" }),
+      ),
+    );
     return { me, canEdit: false, session: null, openStudio() {}, destroy() {} };
   }
   container.replaceChildren();
@@ -2394,6 +3489,8 @@ export async function mountCmsStudio(container, config = {}) {
     destroy() {
       studio.destroyPreview();
       unbind();
+      app.session.destroy();
+      if (typeof window !== "undefined") delete window.__kitshnCmsStudio;
       container.replaceChildren();
     },
   };

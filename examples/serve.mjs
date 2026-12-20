@@ -256,7 +256,7 @@ const previewServer = createServer(async (req, res) => {
   const url = new URL(req.url, `http://${host}:${previewPort}`);
   const path = decodeURIComponent(url.pathname);
   if (path === "/favicon.ico") return res.writeHead(204, { "cache-control": "no-store" }).end();
-  if (path === "/" || path === "/index.html" || path === "/examples/preview.html") {
+  if (path === "/" || path === "/index.html" || path === "/examples/" || path === "/examples/index.html" || path === "/examples/preview.html") {
     return serveStatic(res, "/examples/preview.html", (html) => html.replaceAll("__MAIN_PORT__", String(port)));
   }
   if (path.startsWith("/_kitshn/")) return res.writeHead(404).end("Not found");

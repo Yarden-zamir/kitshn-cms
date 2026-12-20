@@ -24,6 +24,8 @@ export declare function countByStatus(
   rows: ReadonlyArray<Pick<CollectionRow, "data">>,
   col?: CollectionSchema | null,
 ): Record<string, number>;
+/** Folds text for diacritic-insensitive search across Latin, Hebrew niqqud and Arabic harakat/alef variants. */
+export declare function foldText(text: unknown): string;
 export declare function filterRows<R extends Pick<CollectionRow, "data" | "id">>(
   rows: ReadonlyArray<R>,
   filter?: { status?: string; query?: string },

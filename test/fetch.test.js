@@ -136,10 +136,13 @@ test("fetchLiveCmsContent handles empty site, missing draft and invalid inputs",
   const { fetchImpl } = makeMockFetch({ cms: {}, cms_drafts: {} });
   const empty = await fetchLiveCmsContent({
     siteOrigin: "http://127.0.0.1:4173",
-    sections: [{ id: "home", fields: [{ key: "title", type: "text" }] }],
+    sections: [
+      { id: "home", fields: [{ key: "title", type: "text" }, { key: "copy", type: "bilingual" }] },
+    ],
+    locales: ["he", "ar"],
     fetchImpl,
   });
-  assert.deepEqual(empty.content, { home: { title: "" } });
+  assert.deepEqual(empty.content, { home: { title: "", copy: { he: "", ar: "" } } });
   assert.equal(empty.manifestRevision, null);
 
   await assert.rejects(

@@ -468,3 +468,103 @@ test("hydrateCms opens no live socket by default, nor for visitors with live: tr
   assert.equal(subscribes(), 2, "an editor with live: true");
   editor.stop();
 });
+
+test("applyCmsToDom supports data-cms-lines, data-cms-bg, data-cms-tel, data-cms-mailto, explicit clear, paragraph template cache, closest lightbox, and null show", () => {
+  const doc = new FakeDocument();
+  doc.documentElement.setAttribute("lang", "en");
+  const linesEl = el(doc, "p", { "data-cms-lines": "site:hours" }, "Old");
+  const bgEl = el(doc, "div", { "data-cms-bg": "home:bannerBg" });
+  const telEl = el(doc, "a", { "data-cms-tel": "site:phone", href: "tel:000" }, "Call");
+  const mailEl = el(doc, "a", { "data-cms-mailto": "site:email", href: "mailto:old@x.co" }, "Email");
+  const optImg = el(doc, "img", { src: "/old.jpg", srcset: "/old-2x.jpg 2x", alt: "Old" });
+  const lbWrap = el(doc, "a", { href: "/old.jpg", "data-lightbox-item": "", "data-lightbox-src": "/old.jpg" }, el(doc, "picture", {}, optImg));
+  const imgBox = el(doc, "figure", { "data-cms-image": "home:cover" }, lbWrap);
+  const optLink = el(doc, "a", { "data-cms-href": "site:instagram", href: "https://old.example" }, "IG");
+  const paras = el(doc, "div", { "data-cms-paragraphs": "home:intro" }, el(doc, "p", { class: "prose-p" }, "Initial"));
+  const showNull = el(doc, "div", { "data-cms-show": "site:optional" }, "Optional");
+  doc.body.append(linesEl, bgEl, telEl, mailEl, imgBox, optLink, paras, showNull);
+
+  applyCmsToDom(
+    {
+      home: {
+        bannerBg: { src: "/_kitshn/uploads/bg1" },
+        cover: { src: "/_kitshn/uploads/c1", alt: "Cover" },
+        intro: [],
+      },
+      site: {
+        hours: "Sun-Thu 09:00\nFri 09:00-14:00\n<script>alert(1)</script>",
+        phone: "+972 52-123-4567",
+        email: "hello@example.com",
+        instagram: "",
+        optional: null,
+      },
+    },
+    {},
+    doc,
+  );
+
+  // data-cms-lines renders safe <br> nodes without innerHTML.
+  assert.equal(linesEl.children.filter((c) => c.tagName === "BR").length, 2);
+  assert.equal(linesEl.textContent, "Sun-Thu 09:00Fri 09:00-14:00<script>alert(1)</script>");
+  assert.equal(linesEl.querySelectorAll("script").length, 0);
+
+  // data-cms-bg sets safe background-image.
+  assert.equal(bgEl.getAttribute("style"), 'background-image:url("/_kitshn/uploads/bg1")');
+
+  // data-cms-tel & data-cms-mailto derive safe hrefs.
+  assert.equal(telEl.getAttribute("href"), "tel:+972521234567");
+  assert.equal(mailEl.getAttribute("href"), "mailto:hello@example.com");
+
+  // img.closest("[data-lightbox-item]") updates outer <a> even through <picture>.
+  assert.equal(optImg.getAttribute("src"), "/_kitshn/uploads/c1");
+  assert.equal(lbWrap.getAttribute("href"), "/_kitshn/uploads/c1");
+  assert.equal(lbWrap.getAttribute("data-lightbox-src"), "/_kitshn/uploads/c1");
+
+  // Explicit "" removes href on data-cms-href.
+  assert.equal(optLink.hasAttribute("href"), false);
+
+  // data-cms-show hides on null/undefined when section exists in store.
+  assert.equal(showNull.hasAttribute("hidden"), true);
+
+  // Paragraphs cleared to [] then repopulated still reuse the WeakMap-cached <p class="prose-p"> template!
+  assert.equal(paras.children.length, 0);
+  applyCmsToDom(
+    {
+      home: {
+        bannerBg: "",
+        cover: { src: "", alt: "" },
+        intro: ["Back again"],
+      },
+      site: {
+        phone: "",
+        email: "",
+      },
+    },
+    {},
+    doc,
+  );
+  assert.equal(paras.children.length, 1);
+  assert.equal(paras.children[0].getAttribute("class"), "prose-p");
+  assert.equal(paras.children[0].textContent, "Back again");
+  // Explicit "" clears image src, bg, tel and mailto.
+  assert.equal(optImg.hasAttribute("src"), false);
+  assert.equal(lbWrap.hasAttribute("href"), false);
+  assert.equal(bgEl.hasAttribute("style"), false);
+  assert.equal(telEl.hasAttribute("href"), false);
+  assert.equal(mailEl.hasAttribute("href"), false);
+
+  // Non-empty unsafe values remain refused.
+  applyCmsToDom(
+    {
+      home: { bannerBg: "javascript:alert(1)", cover: { src: "javascript:alert(1)" } },
+      site: { phone: "no-digits", email: "not-an-email", instagram: "javascript:alert(1)" },
+    },
+    {},
+    doc,
+  );
+  assert.equal(bgEl.hasAttribute("style"), false);
+  assert.equal(optImg.hasAttribute("src"), false);
+  assert.equal(telEl.hasAttribute("href"), false);
+  assert.equal(mailEl.hasAttribute("href"), false);
+  assert.equal(optLink.hasAttribute("href"), false);
+});

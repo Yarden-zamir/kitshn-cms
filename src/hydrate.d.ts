@@ -259,7 +259,7 @@ export declare function applyCmsToDom(
 ): number;
 export declare function connectPreviewReceiver(
   runtime: Pick<HydrateRuntime, "config" | "apply" | "store"> & { previewEmbedded?: boolean },
-  opts?: { readonly window?: Window; readonly document?: Document },
+  opts?: { readonly window?: Window; readonly document?: Document; readonly allowSameOrigin?: boolean },
 ): () => void;
 export declare function hydrateCms(config?: CmsConfig): Promise<HydrateRuntime>;
 

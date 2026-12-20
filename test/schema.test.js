@@ -45,7 +45,7 @@ const config = {
 };
 
 test("every field type is known and the sample schema is valid", () => {
-  assert.equal(FIELD_TYPES.length, 12);
+  assert.equal(FIELD_TYPES.length, 15);
   assert.deepEqual(validateSchema(config), []);
 });
 
@@ -84,10 +84,24 @@ test("validateValue codes", () => {
   assert.deepEqual(validateValue({ key: "t", type: "text", required: true }, ""), [{ path: "t", message: "required" }]);
   assert.deepEqual(validateValue({ type: "text", maxLength: 2 }, "abc", "t"), [{ path: "t", message: "too-long" }]);
   assert.deepEqual(validateValue({ type: "url" }, "javascript:alert(1)", "u"), [{ path: "u", message: "invalid-url" }]);
+  assert.deepEqual(validateValue({ type: "url" }, "//evil.com/x", "u"), [{ path: "u", message: "invalid-url" }]);
+  assert.deepEqual(validateValue({ type: "url" }, "https:///bad", "u"), [{ path: "u", message: "invalid-url" }]);
   assert.deepEqual(validateValue({ type: "url" }, "/contact", "u"), []);
   assert.deepEqual(validateValue({ type: "url" }, "https://wa.me/972", "u"), []);
+  assert.deepEqual(validateValue({ type: "email" }, "not-an-email", "e"), [{ path: "e", message: "invalid-email" }]);
+  assert.deepEqual(validateValue({ type: "email" }, "owner@example.com", "e"), []);
+  assert.deepEqual(validateValue({ type: "phone" }, "abc", "p"), [{ path: "p", message: "invalid-phone" }]);
+  assert.deepEqual(validateValue({ type: "phone" }, "+972 52-123-4567", "p"), []);
+  assert.deepEqual(validateValue({ type: "youtube" }, "https://example.com/nope", "y"), [{ path: "y", message: "invalid-youtube" }]);
+  assert.deepEqual(validateValue({ type: "youtube" }, "https://youtu.be/aqz-KE-bpKQ", "y"), []);
+  assert.deepEqual(validateValue({ type: "youtube" }, "aqz-KE-bpKQ", "y"), []);
   assert.deepEqual(validateValue({ type: "number", min: 0 }, -1, "n"), [{ path: "n", message: "too-small" }]);
   assert.deepEqual(validateValue({ type: "select", options: ["a"] }, "b", "s"), [{ path: "s", message: "invalid-option" }]);
+  const primList = { key: "tags", type: "list", of: { type: "email" } };
+  assert.deepEqual(validateSchema({ sections: [{ id: "s", fields: [primList] }] }), []);
+  assert.equal(defaultItemFor(primList), "");
+  assert.deepEqual(validateValue(primList, ["a@b.co", "bad"], "tags"), [{ path: "tags[1]", message: "invalid-email" }]);
+  assert.equal(fieldAtPath({ sections: [{ id: "s", fields: [primList] }] }, "s", "tags[0]").type, "email");
   const problems = validateFields(config.sections[0].fields, { tours: [{ slug: "", en: { title: "x" } }], contact: { site: "nope" } });
   assert.deepEqual(problems, [
     { path: "tours[0].slug", message: "required" },
@@ -113,9 +127,12 @@ test("fieldAtPath resolves locales, list items and slug selectors", () => {
 test("labels and item names", () => {
   assert.equal(labelOf({ en: "Home", he: "בית" }, "he"), "בית");
   assert.equal(labelOf({ en: "Home" }, "he"), "Home");
+  assert.equal(labelOf({ en: "", he: "שלום" }, "en"), "שלום");
   assert.equal(humanize("welcomeTitle"), "Welcome title");
   assert.equal(humanize("price_ils"), "Price ils");
   assert.equal(itemLabel(tours, { en: { title: "Ramadan" }, he: { title: "רמדאן" } }, 0, "he"), "רמדאן");
+  assert.equal(itemLabel(tours, { slug: "raw-slug", he: { title: "" }, en: { title: "English Title" } }, 0, "he"), "English Title");
+  assert.equal(itemLabel(tours, { slug: "raw-slug", ar: { title: "عنوان عربي" } }, 0, "he"), "عنوان عربي");
   assert.equal(itemLabel({ type: "list", fields: [] }, { slug: "s" }, 0), "s");
   assert.equal(itemLabel({ type: "list", fields: [] }, {}, 4), "#5");
   assert.equal(itemLabel({ type: "list", fields: [], itemLabel: (it) => it.q }, { q: "Q?" }, 0), "Q?");

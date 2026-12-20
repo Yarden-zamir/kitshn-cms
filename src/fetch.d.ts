@@ -1,7 +1,7 @@
 import type { Revision } from "./client.js";
 import type { CmsDraftLoaded } from "./drafts.js";
 import type { CmsConfig, CmsManifest, CmsStore } from "./hydrate.js";
-import type { SectionSchema } from "./schema.js";
+import type { Locale, SectionSchema } from "./schema.js";
 
 export interface FetchLiveCmsOptions {
   /** Origin of the live kitshn Active Site (e.g. `"https://site.example.com"` or `"http://127.0.0.1:4173"`). */
@@ -18,6 +18,8 @@ export interface FetchLiveCmsOptions {
   readonly defaults?: CmsStore;
   /** Optional section schemas used to derive empty structural defaults when `defaults` is omitted. */
   readonly sections?: ReadonlyArray<SectionSchema>;
+  /** Optional content locales passed to `createEmptyStore` when deriving defaults from `sections`. */
+  readonly locales?: ReadonlyArray<Locale>;
   /** Extra request headers (for example auth headers on private sites). */
   readonly headers?: Readonly<Record<string, string>>;
   /** Custom fetch implementation (for tests or custom runtimes). */

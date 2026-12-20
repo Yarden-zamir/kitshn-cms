@@ -20,7 +20,10 @@
       import { collections, defaults, drafts, sections, storage } from "/examples/cms-config.js";
 
       const params = new URLSearchParams(location.search);
-      const locale = params.get("lang") === "he" ? "he" : "en";
+      const rawLang = params.get("lang");
+      const locale = rawLang === "he" || rawLang === "ar" ? rawLang : "en";
+      document.documentElement.lang = locale;
+      document.documentElement.dir = locale === "en" ? "ltr" : "rtl";
       await mountCmsStudio(document.querySelector("#studio"), {
         siteName: "Demo Woodshop",
         siteUrl: "/examples/",

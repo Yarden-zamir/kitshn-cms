@@ -8,6 +8,7 @@ import {
   kvGet,
   kvSet,
   listUploads,
+  listUploadsDetailed,
   submitCollectionRow,
   uploadImage,
   type CollectionRow,
@@ -50,6 +51,7 @@ import {
   type CmsStorage,
 } from "kitshn-cms/hydrate";
 import { getByPath, setByPath } from "kitshn-cms/path";
+import { foldText } from "kitshn-cms/inbox";
 import { validateSchema, type SectionSchema } from "kitshn-cms/schema";
 import { changesForSave, createEditorStore } from "kitshn-cms/state";
 import { initLightbox, initSlideshow, initYouTubeFacades } from "kitshn-cms/widgets";
@@ -65,10 +67,15 @@ const sections: SectionSchema[] = [
       { key: "hero", type: "gallery", captions: false },
       { key: "cover", type: "image", valueFormat: "object" },
       { key: "showBanner", type: "boolean" },
-      { key: "layout", type: "select", options: ["grid", { value: "list", label: { en: "List", he: "רשימה" } }] },
+      { key: "email", type: "email" },
+      { key: "phone", type: "phone" },
+      { key: "video", type: "youtube" },
+      { key: "tags", type: "list", of: { type: "text" } },
+      { key: "layout", type: "select", options: ["grid", { value: "list", label: { en: "List", he: "רשימה", ar: "قائمة" } }] },
       {
         key: "tours",
         type: "list",
+        filterBy: "category",
         itemLabel: "{locale}.title",
         itemImage: "photos[0]",
         defaultItem: () => ({ slug: "new-tour", en: { title: "" }, he: { title: "" }, photos: [] }),
@@ -170,7 +177,9 @@ async function main(): Promise<void> {
   const row: CollectionRow = { id: "x", data: {}, version: 1, createdAt: 0, updatedAt: 0 };
   void row;
   const uploads = await listUploads();
-  void uploads;
+  const detailedUploads = await listUploadsDetailed();
+  const folded: string = foldText("שָׁלוֹם");
+  void [uploads, detailedUploads, folded];
   const draftCfg: DraftsConfig = { collection: "cms_drafts" };
   void draftCfg;
   const slug: string = slugifyDraftId("Spring Launch");
@@ -191,7 +200,12 @@ async function main(): Promise<void> {
     await dismissSubmission(asCms, subs[0].rowId);
   }
   const emptyStore = createEmptyStore(sections);
-  const fetched = await fetchLiveCmsContent({ siteOrigin: "https://site.example.com", draftId: active, rewriteUploadsOrigin: "https://site.example.com" });
+  const fetched = await fetchLiveCmsContent({
+    siteOrigin: "https://site.example.com",
+    draftId: active,
+    locales: ["he", "ar"],
+    rewriteUploadsOrigin: "https://site.example.com",
+  });
   const stopPreview = connectPreviewReceiver(runtime);
   stopPreview();
   const sampleDraft: CmsDraftRecord = { id: slug, title: "Spring", baseRevision: null, schemaVersion: 1, updatedAt: "" };
