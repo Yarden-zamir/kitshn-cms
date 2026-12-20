@@ -21,8 +21,10 @@ Configure the Active Site collections in `kitshn.recipe.ts` without `createRateL
 
 ```ts
 site({
-  output: "public",
-  live: true,
+  output: "dist",
+  suggest: { room: "Public apps" },
+  // Put PR previews in the same public Room so `/admin/` can iframe-preview them without a Cloudflare Access wall.
+  previews: { suggest: { room: "Public apps" } },
   uploads: { enabled: true },
   collections: {
     cms: { rules: { read: "view", create: "control", update: "control", delete: "control" } },
