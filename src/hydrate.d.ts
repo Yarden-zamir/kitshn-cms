@@ -73,11 +73,24 @@ export interface CmsConfig {
    */
   readonly cache?: boolean;
   /**
-   * The immutable section manifest baked into the static HTML at build time (e.g. from `fetchLiveCmsContent`).
-   * When every live manifest entry still matches these immutable keys, `hydrateCms` skips all section reads and DOM
-   * re-renders (0 section fetches, 1 manifest check). Ignored when `allSections` or a `?draft=` is active.
+   * The live manifest whose published content is baked into the static HTML (the `manifest` from
+   * `fetchLiveCmsContent` without `draftId`). When the live manifest names exactly these immutable keys,
+   * `hydrateCms` reads only the manifest, patches nothing and sets `runtime.builtMatch`. It still reads the sections
+   * when this tab's session cache painted another publish, and it ignores this with `allSections`, an active
+   * `?draft=` or `previewMode`, and in `runtime.refresh()`. Honored with `cache: false`.
+   *
+   * Never pass the manifest of a build that baked a draft (a PR preview built with `draftId`): the HTML then
+   * differs from the live content this manifest names.
    */
   readonly builtManifest?: CmsManifest | { readonly sections: Readonly<Record<string, string>> } | null;
+  /**
+   * The published content baked into the static HTML with `builtManifest` (the `content` from
+   * `fetchLiveCmsContent`). On a build match it becomes the result's `overrides` and `runtime.store`, so code that
+   * reads the store sees the live content without a section read. Without it, a build match leaves only `defaults`
+   * in `runtime.store` (the page itself keeps the baked content): read the page, or supply this, when code needs
+   * the values. A value that misses a live section disables the build match.
+   */
+  readonly builtContent?: CmsStore | null;
   /** The element to patch. Default `document`. */
   readonly root?: ParentNode;
   /** Re-render components that data attributes cannot express (slideshows, product grids, FAQ lists). */
@@ -125,7 +138,10 @@ export interface CmsLoadResult {
   /** False when no kitshn backend answered (static preview). */
   readonly available: boolean;
   readonly hasOverrides: boolean;
-  /** True when the live manifest matched `config.builtManifest` and all section fetches were skipped. */
+  /**
+   * True when the live manifest matched `config.builtManifest` and all section reads were skipped. `store` and
+   * `overrides` then hold `config.builtContent` when supplied, otherwise only the defaults.
+   */
   readonly builtMatch?: boolean;
   readonly errors: ReadonlyArray<{ readonly key: string; readonly error: unknown }>;
   getSection<T = any>(sectionId: string): T | undefined;
@@ -179,6 +195,11 @@ export interface HydrateRuntime {
   draftRevision: Revision | null;
   /** True when `?draft=<id>` was requested in the URL but no matching draft existed. */
   draftNotFound: boolean;
+  /**
+   * True when the first load matched `config.builtManifest`: the page kept its baked HTML and `store` holds
+   * `config.builtContent` when supplied, otherwise only the defaults. `refresh()` sets it to false.
+   */
+  builtMatch: boolean;
   /** True once a trusted parent editor has driven this page over `postMessage`. */
   previewEmbedded: boolean;
   /** True while the editor holds a draft; live updates then only set `stale`. */
@@ -186,7 +207,7 @@ export interface HydrateRuntime {
   stale: boolean;
   /** Patches the page from another store (editor preview). */
   apply(store: CmsStore, reason?: HydrateReason): number;
-  /** Reloads published content (and active draft, if any) and patches the page. */
+  /** Reloads published content (and active draft, if any) and patches the page. Never takes the build fast path. */
   refresh(): Promise<CmsLoadResult>;
   /** Stops following live updates and disconnects any preview receiver. */
   stop(): void;
@@ -271,6 +292,10 @@ export declare function connectPreviewReceiver(
   runtime: Pick<HydrateRuntime, "config" | "apply" | "store"> & { previewEmbedded?: boolean },
   opts?: { readonly window?: Window; readonly document?: Document; readonly allowSameOrigin?: boolean },
 ): () => void;
+/**
+ * Loads published content (plus an active `?draft=`), patches the page and dispatches `kcms:hydrated` on `document`
+ * with `{ store, reason, draftId, builtMatch }` (`builtMatch` true when the page kept its baked HTML).
+ */
 export declare function hydrateCms(config?: CmsConfig): Promise<HydrateRuntime>;
 
 export type { KvEntry };

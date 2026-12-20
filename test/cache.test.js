@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 
 import { setKitshnSdk } from "../src/client.js";
+import { saveDraft } from "../src/drafts.js";
 import {
   clearCmsCache,
   cmsCacheKey,
@@ -414,4 +415,208 @@ test("builtManifest skips all section fetches and DOM patches when live immutabl
   const editorLoad = await loadCmsStore({ defaults, storage, builtManifest }, { allSections: true });
   assert.equal(editorLoad.builtMatch, undefined);
   assert.equal(editorLoad.store.home.en.welcomeTitle, "Baked Title");
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// builtManifest: the fast path never paints the defaults over the baked HTML or newer content.
+
+const COL = { kind: "collection", collection: "cms" };
+const COL_CACHE = "kcms:cache:v1:col:cms";
+/** Empty structural defaults, as `createEmptyStore` derives them: painting them blanks the page. */
+const emptyDefaults = { home: { en: { welcomeTitle: "" } }, site: { phone: "" } };
+
+function publishRows(sdk, version, sections) {
+  const keys = {};
+  for (const [id, [key, value]] of Object.entries(sections)) {
+    seedRow(sdk, "cms", key, { sectionId: id, value });
+    keys[id] = key;
+  }
+  seedRow(sdk, "cms", "manifest", { version, updatedAt: `2026-12-20T0${version}:00:00Z`, sections: keys });
+  return { version, sections: keys };
+}
+
+const rowReads = (sdk) => sdk.calls.filter((c) => c[0] === "collection.get" && c[2] !== "manifest").map((c) => c[2]);
+
+/** Collects `kcms:hydrated` details from a global `document` for the duration of `fn`. */
+async function withHydratedEvents(fn) {
+  const prev = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const target = new EventTarget();
+  const details = [];
+  target.addEventListener("kcms:hydrated", (e) => details.push(/** @type {CustomEvent} */ (e).detail));
+  Object.defineProperty(globalThis, "document", { configurable: true, writable: true, value: target });
+  try {
+    return await fn(details);
+  } finally {
+    if (prev) Object.defineProperty(globalThis, "document", prev);
+    else delete globalThis.document;
+  }
+}
+
+test("builtManifest: a tab that cached an older publish repaints the live content instead of blanking it", async () => {
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  publishRows(sdk, 2, { home: ["sec-home-v2", { en: { welcomeTitle: "V2 Title" } }], site: ["sec-site-v2", { phone: "052-2" }] });
+  await hydrateCms({ defaults: emptyDefaults, storage: COL, root: page().doc });
+  assert.equal(readCmsCache(COL).overrides.home.en.welcomeTitle, "V2 Title");
+
+  // v3 is published and deployed: the new build bakes v3 into the HTML and passes the v3 manifest.
+  const v3 = publishRows(sdk, 3, { home: ["sec-home-v3", { en: { welcomeTitle: "V3 Title" } }], site: ["sec-site-v2", { phone: "052-2" }] });
+  const p = page();
+  p.title.textContent = "V3 Title";
+  p.phone.textContent = "052-2";
+  sdk.calls.length = 0;
+  const rt = await hydrateCms({ defaults: emptyDefaults, storage: COL, builtManifest: v3, root: p.doc });
+  assert.equal(rt.builtMatch, false, "a stale cached paint disables the build match");
+  assert.equal(p.title.textContent, "V3 Title", "never blanked to the empty default");
+  assert.equal(p.phone.textContent, "052-2");
+  assert.deepEqual(rowReads(sdk), ["sec-home-v3"], "only the changed section is read; the unchanged one comes from the cache");
+  assert.equal(rt.store.home.en.welcomeTitle, "V3 Title");
+  assert.equal(readCmsCache(COL).overrides.home.en.welcomeTitle, "V3 Title", "the cache now holds v3");
+
+  // The same tab on the next page: the cache now matches the build, so the fast path applies again.
+  sdk.calls.length = 0;
+  const next = page();
+  next.title.textContent = "V3 Title";
+  next.phone.textContent = "052-2";
+  const rt2 = await hydrateCms({ defaults: emptyDefaults, storage: COL, builtManifest: v3, root: next.doc });
+  assert.equal(rt2.builtMatch, true);
+  assert.deepEqual(rowReads(sdk), []);
+  assert.equal(next.title.textContent, "V3 Title");
+});
+
+test("builtManifest: a cached section the live manifest dropped takes the normal read and returns to its default", async () => {
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  const v1 = publishRows(sdk, 1, { home: ["sec-home-v1", { en: { welcomeTitle: "V1 Title" } }] });
+  // The cache holds a publish the live manifest no longer names (a section that is gone).
+  publishRows(sdk, 2, { home: ["sec-home-v1", { en: { welcomeTitle: "V1 Title" } }], site: ["sec-site-v2", { phone: "052-2" }] });
+  await hydrateCms({ defaults: emptyDefaults, storage: COL, root: page().doc });
+  seedRow(sdk, "cms", "manifest", { version: 3, sections: v1.sections });
+  const p = page();
+  p.title.textContent = "V1 Title";
+  const rt = await hydrateCms({ defaults: { ...emptyDefaults, site: { phone: "050-0000000" } }, storage: COL, builtManifest: v1, root: p.doc });
+  assert.equal(rt.builtMatch, false);
+  assert.equal(p.title.textContent, "V1 Title");
+  assert.equal(p.phone.textContent, "050-0000000", "the cached section the server dropped goes back to its default");
+});
+
+test("builtManifest: runtime.refresh() reads the real content and never paints the defaults", async () => {
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  const v1 = publishRows(sdk, 1, { home: ["sec-home-v1", { en: { welcomeTitle: "Baked Title" } }], site: ["sec-site-v1", { phone: "052-1" }] });
+  const p = page();
+  p.title.textContent = "Baked Title";
+  p.phone.textContent = "052-1";
+  const rt = await hydrateCms({ defaults: emptyDefaults, storage: COL, builtManifest: v1, cache: false, root: p.doc });
+  assert.equal(rt.builtMatch, true);
+  sdk.calls.length = 0;
+  const next = await rt.refresh();
+  assert.equal(next.builtMatch, undefined);
+  assert.equal(rt.builtMatch, false);
+  assert.deepEqual(rowReads(sdk).sort(), ["sec-home-v1", "sec-site-v1"]);
+  assert.equal(p.title.textContent, "Baked Title");
+  assert.equal(p.phone.textContent, "052-1");
+  assert.equal(rt.store.home.en.welcomeTitle, "Baked Title");
+});
+
+test("builtManifest: runtime.refresh() on a ?draft= page keeps the draft and the live content", async () => {
+  const savedLocation = Object.getOwnPropertyDescriptor(globalThis, "location");
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  try {
+    const v1 = publishRows(sdk, 1, { home: ["sec-home-v1", { en: { welcomeTitle: "Live Title" } }], site: ["sec-site-v1", { phone: "052-1" }] });
+    const config = { defaults: emptyDefaults, sections: [{ id: "home", fields: [] }, { id: "site", fields: [] }], storage: COL, builtManifest: v1 };
+    await saveDraft(config, { id: "spring", title: "Spring", sections: { home: { en: { welcomeTitle: "Draft Title" } } } });
+    Object.defineProperty(globalThis, "location", { value: new URL("https://site.example/?draft=spring"), configurable: true, writable: true });
+    const p = page();
+    p.title.textContent = "Live Title";
+    p.phone.textContent = "052-1";
+    const rt = await hydrateCms({ ...config, root: p.doc });
+    assert.equal(rt.builtMatch, false, "a draft view never takes the build fast path");
+    assert.equal(p.title.textContent, "Draft Title");
+    assert.equal(p.phone.textContent, "052-1");
+    await rt.refresh();
+    assert.equal(p.title.textContent, "Draft Title");
+    assert.equal(p.phone.textContent, "052-1", "refresh never paints the empty defaults");
+  } finally {
+    if (savedLocation) Object.defineProperty(globalThis, "location", savedLocation);
+    else delete globalThis.location;
+  }
+});
+
+test("builtManifest: builtContent fills runtime.store, and kcms:hydrated carries builtMatch", async () => {
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  const v1 = publishRows(sdk, 1, { home: ["sec-home-v1", { en: { welcomeTitle: "Baked Title" } }], site: ["sec-site-v1", { phone: "052-1" }] });
+  const builtContent = { home: { en: { welcomeTitle: "Baked Title" } }, site: { phone: "052-1" } };
+
+  await withHydratedEvents(async (details) => {
+    const p = page();
+    p.title.textContent = "Baked Title";
+    let hydrated = 0;
+    const rt = await hydrateCms({ defaults: emptyDefaults, storage: COL, builtManifest: v1, builtContent, root: p.doc, onHydrate: () => hydrated++ });
+    assert.equal(rt.builtMatch, true);
+    assert.equal(rt.result.hasOverrides, true);
+    assert.equal(rt.store.home.en.welcomeTitle, "Baked Title");
+    assert.equal(rt.store.site.phone, "052-1");
+    assert.deepEqual(rt.result.overrides, builtContent);
+    assert.notEqual(rt.result.overrides.home, builtContent.home, "a copy, not the caller's object");
+    assert.equal(hydrated, 0, "the baked page is not patched");
+    assert.deepEqual(rowReads(sdk), []);
+    assert.deepEqual(details.map((d) => [d.reason, d.builtMatch]), [["load", true]]);
+  });
+
+  // Without builtContent the store holds only the defaults, and nothing paints them.
+  await withHydratedEvents(async (details) => {
+    const p = page();
+    p.title.textContent = "Baked Title";
+    p.phone.textContent = "052-1";
+    const rt = await hydrateCms({ defaults: emptyDefaults, storage: COL, builtManifest: v1, cache: false, root: p.doc });
+    assert.equal(rt.builtMatch, true);
+    assert.equal(rt.store.home.en.welcomeTitle, "");
+    assert.equal(p.title.textContent, "Baked Title");
+    assert.equal(p.phone.textContent, "052-1");
+    assert.deepEqual(details.map((d) => [d.reason, d.builtMatch]), [["load", true]]);
+    await rt.refresh();
+    assert.deepEqual(details.map((d) => [d.reason, d.builtMatch]), [["load", true], ["live", false]]);
+    assert.equal(p.title.textContent, "Baked Title");
+  });
+
+  // builtContent that misses a live section cannot stand in for the reads.
+  const partial = await loadCmsStore({ defaults: emptyDefaults, storage: COL, builtManifest: v1, builtContent: { home: builtContent.home }, cache: false });
+  assert.equal(partial.builtMatch, undefined);
+  assert.equal(partial.store.site.phone, "052-1");
+});
+
+test("builtManifest: cache: false still takes the build match", async () => {
+  const sdk = createMockSdk();
+  setKitshnSdk(sdk);
+  const v1 = publishRows(sdk, 1, { home: ["sec-home-v1", { en: { welcomeTitle: "Baked Title" } }] });
+  const p = page();
+  p.title.textContent = "Baked Title";
+  const rt = await hydrateCms({ defaults: emptyDefaults, storage: COL, builtManifest: v1, cache: false, root: p.doc });
+  assert.equal(rt.builtMatch, true);
+  assert.equal(rt.result.builtMatch, true);
+  assert.deepEqual(rowReads(sdk), []);
+  assert.equal(p.title.textContent, "Baked Title");
+  assert.equal(session.map.has(COL_CACHE), false, "cache: false writes nothing");
+});
+
+test("builtManifest: a section reset after the build is patched back to its defaults unless authoritative", async () => {
+  for (const authoritative of [false, true]) {
+    const sdk = createMockSdk();
+    setKitshnSdk(sdk);
+    session.map.clear();
+    const built = publishRows(sdk, 1, { home: ["sec-home-v1", { en: { welcomeTitle: "Baked Title" } }], site: ["sec-site-v1", { phone: "052-1" }] });
+    // An editor resets `home` after the deploy: the manifest no longer names it.
+    seedRow(sdk, "cms", "manifest", { version: 2, sections: { site: "sec-site-v1" } });
+    const p = page();
+    p.title.textContent = "Baked Title";
+    p.phone.textContent = "052-1";
+    const rt = await hydrateCms({ defaults, storage: COL, builtManifest: built, authoritative, root: p.doc });
+    assert.equal(rt.builtMatch, false);
+    assert.equal(p.title.textContent, authoritative ? "Baked Title" : "Welcome", `authoritative: ${authoritative}`);
+    assert.equal(p.phone.textContent, "052-1");
+    setKitshnSdk(undefined);
+  }
 });

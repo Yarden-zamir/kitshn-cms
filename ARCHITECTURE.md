@@ -47,6 +47,12 @@
 - Live published overrides are cached per tab in `sessionStorage` (`kcms:cache:v1:col:<collection>` or `kcms:cache:v1:kv`) so repeat page loads paint immediately (`reason: "cache"`) and revalidate by reading only the manifest plus any section whose immutable key changed.
 - When `?draft=<slug>` or `previewMode: true` is active, `hydrateCms` never reads from or writes to the live `sessionStorage` cache.
 
+### 5. Build match (`builtManifest`)
+- A build that bakes live content into the HTML passes the live manifest it read as `builtManifest`, and optionally the content as `builtContent`. When the live manifest names exactly those immutable keys, `loadCmsStore` returns `builtMatch: true` after one manifest read and `hydrateCms` patches nothing.
+- The page must actually show the baked content. A session cache that painted another publish, an active `?draft=`, `previewMode` and `runtime.refresh()` therefore always take the normal read. `cache: false` does not disable the match.
+- Without `builtContent`, a matched result's `store` holds only the defaults, so a match never patches the page from it. A PR preview built with `draftId` must not pass its manifest: its HTML shows the draft.
+- On a non-`authoritative` site, a section named in `builtManifest` but no longer published is patched back to its defaults.
+
 ## Trusted-editor → cross-origin PR preview bridge
 
 PR preview deployments run on separate isolated hosts with no production `SiteDO` and no production session cookies:
@@ -88,4 +94,6 @@ PR preview deployments run on separate isolated hosts with no production `SiteDO
 - `./drafts` (`src/drafts.js`) — versioned drafts, publishing, submissions, URL & upload helpers
 - `./fetch` (`src/fetch.js`) — build-time live/draft fetcher & `createEmptyStore`
 - `./editor` (`src/editor.js`) — inline editing, Draft Banner, Save Clarification modals, Studio, Live Preview split pane
-- `./widgets`, `./path`, `./schema`, `./state`, `./inbox`, `./styles.css`
+- `./widgets`, `./path`, `./schema`, `./state`, `./inbox`
+- `./styles.css` — every `.kcms-*` style, editor and Studio included. Load it lazily with the editor; under Vite or Astro import it as `?url` and inject a `<link>`, since the bundler hoists dynamic CSS imports into the static page CSS
+- `./widgets.css` — the public subset: slideshow, lightbox (with `html.kcms-lb-open` scroll lock) and YouTube facades

@@ -332,15 +332,7 @@ async function readStore(backend, ids, manifestEntry, errors, cached) {
   return { manifest, revisions, versions, overrides, missing };
 }
 
-/**
- * Reads the manifest and the section entries it names, from `config.storage` (default KV). `allSections` also
- * reports every configured section in `versions`/`revisions` (0/null when unpublished), as the editor expects.
- * Never throws: a missing backend or a failed read leaves the defaults in place and is reported in `errors`.
- *
- * `cached` (from `readCmsCache`) reuses the value of every section whose immutable key the cache already names, so an
- * unchanged manifest costs one read. The manifest itself is always read. Unless `config.cache` is false, a load
- * without errors stores what it read in the session cache, or removes the entry when nothing is published.
- */
+/** Whether every live manifest entry is an immutable key that `built` (baked into the static HTML) also names. */
 function manifestsMatchBuilt(live, built) {
   if (!isPlainObject(built) || !isPlainObject(built.sections)) return false;
   const liveIds = Object.keys(live.sections);
@@ -353,6 +345,34 @@ function manifestsMatchBuilt(live, built) {
   return true;
 }
 
+/** Whether `cached` holds a section under a key the live manifest no longer names, so what it painted is stale. */
+function cacheStale(cached, live) {
+  if (!cached || !isPlainObject(cached.overrides)) return false;
+  return Object.keys(cached.overrides).some((id) => !reusable(cached, id, live.sections[id]));
+}
+
+/** A copy of the baked value of each live section, or null when `builtContent` misses one. */
+function builtOverrides(live, builtContent) {
+  if (!isPlainObject(builtContent)) return null;
+  /** @type {Record<string, any>} */
+  const overrides = {};
+  for (const id of Object.keys(live.sections)) {
+    const value = builtContent[id];
+    if (value === null || value === undefined) return null;
+    overrides[id] = cloneJson(value);
+  }
+  return overrides;
+}
+
+/**
+ * Reads the manifest and the section entries it names, from `config.storage` (default KV). `allSections` also
+ * reports every configured section in `versions`/`revisions` (0/null when unpublished), as the editor expects.
+ * Never throws: a missing backend or a failed read leaves the defaults in place and is reported in `errors`.
+ *
+ * `cached` (from `readCmsCache`) reuses the value of every section whose immutable key the cache already names, so an
+ * unchanged manifest costs one read. The manifest itself is always read. Unless `config.cache` is false, a load
+ * without errors stores what it read in the session cache, or removes the entry when nothing is published.
+ */
 export async function loadCmsStore(config = {}, opts = {}) {
   const defaults = config.defaults ?? {};
   const errors = [];
@@ -383,17 +403,26 @@ export async function loadCmsStore(config = {}, opts = {}) {
 
   const cached = opts.cached ?? null;
   const liveManifest = normalizeManifest(manifestEntry?.value);
-  if (!opts.allSections && backend && manifestEntry !== null && errors.length === 0 && manifestsMatchBuilt(liveManifest, config.builtManifest)) {
-    // Every published section matches the immutable keys already baked into the static HTML at build time:
-    // skip all section fetches. Drop any stale session cache entry whose keys no longer match.
-    if (config.cache !== false && cached) {
-      const staleCached = Object.keys(cached.overrides ?? {}).some((id) => !reusable(cached, id, liveManifest.sections[id]));
-      if (staleCached) clearCmsCache(backend.storage);
-    }
+  // Every published section matches the immutable keys already baked into the static HTML at build time: skip all
+  // section reads. Not when this tab's session cache painted a section under another key (a publish older or newer
+  // than the build): the page then no longer shows the baked content, so the full read below repaints it. Supplied
+  // `builtContent` must cover every live section to stand in for the reads.
+  const hasBuiltContent = config.builtContent !== undefined && config.builtContent !== null;
+  const baked = hasBuiltContent ? builtOverrides(liveManifest, config.builtContent) : null;
+  if (
+    !opts.allSections &&
+    backend &&
+    manifestEntry !== null &&
+    errors.length === 0 &&
+    manifestsMatchBuilt(liveManifest, config.builtManifest) &&
+    (!hasBuiltContent || baked !== null) &&
+    !cacheStale(cached, liveManifest)
+  ) {
+    const overrides = baked ?? {};
     return makeResult({
-      store: mergeStore(defaults, {}),
+      store: mergeStore(defaults, overrides),
       defaults,
-      overrides: {},
+      overrides,
       manifest: liveManifest,
       manifestRevision: manifestEntry.revision ?? null,
       manifestVersion: manifestEntry.version ?? 0,
@@ -401,7 +430,7 @@ export async function loadCmsStore(config = {}, opts = {}) {
       versions: {},
       storage: backend.storage,
       available: true,
-      hasOverrides: false,
+      hasOverrides: Object.keys(overrides).length > 0,
       builtMatch: true,
       errors: [],
     });
@@ -662,6 +691,8 @@ function patchImage(img, value, locale, locales, setDims = false) {
   const rawSrc = typeof v.src === "string" ? v.src.trim() : null;
   if (rawSrc === "") {
     if (img.hasAttribute("src")) img.removeAttribute("src");
+    // A deferred slideshow source would bring the deleted photo back once its slide is shown.
+    if (img.hasAttribute("data-src")) img.removeAttribute("data-src");
     if (img.hasAttribute("srcset")) img.removeAttribute("srcset");
     if (img.hasAttribute("sizes")) img.removeAttribute("sizes");
     const picture = img.parentElement;
@@ -675,6 +706,8 @@ function patchImage(img, value, locale, locales, setDims = false) {
   }
   const src = sanitizeUrl(v.src);
   if (!src) return false;
+  // A deferred slideshow source would replace the new photo once its slide is shown.
+  if (img.hasAttribute("data-src")) img.removeAttribute("data-src");
   if (img.getAttribute("src") !== src) {
     img.setAttribute("src", src);
     // A stale srcset would keep showing the old photo.
@@ -1266,7 +1299,13 @@ export async function hydrateCms(config = {}) {
       console.warn("[kitshn-cms] could not apply cached content", error);
     }
   }
-  const loadConfig = useLiveCache ? config : { ...config, cache: false, builtManifest: undefined };
+  // The baked HTML stands for published content: a draft or a preview host never takes the build fast path.
+  const bakedApplies = activeDraftId === null && !config.previewMode;
+  const loadConfig = {
+    ...config,
+    ...(useLiveCache ? {} : { cache: false }),
+    ...(bakedApplies ? {} : { builtManifest: undefined, builtContent: undefined }),
+  };
   let result;
   let loadedDraft = null;
   let draftNotFound = false;
@@ -1314,6 +1353,7 @@ export async function hydrateCms(config = {}) {
     draft: loadedDraft,
     draftRevision: loadedDraft?.revision ?? null,
     draftNotFound,
+    builtMatch: Boolean(result.builtMatch),
     previewEmbedded: false,
     editing: false,
     stale: false,
@@ -1323,12 +1363,16 @@ export async function hydrateCms(config = {}) {
     },
     async refresh() {
       const canCache = config.cache !== false && runtime.draftId === null && !config.previewMode;
-      const next = await loadCmsStore(canCache ? config : { ...config, cache: false }, {
-        cached: canCache ? readCmsCache(config.storage) : null,
-      });
+      // A refresh repaints every section from `runtime.store`, so it always reads the real content: the build fast
+      // path would leave only the defaults there.
+      const next = await loadCmsStore(
+        { ...config, cache: canCache, builtManifest: undefined, builtContent: undefined },
+        { cached: canCache ? readCmsCache(config.storage) : null },
+      );
       // A refresh follows a known change: a failed one must not leave the older content for the next page.
       if (canCache && next.errors.length) clearCmsCache(config.storage);
       runtime.result = next;
+      runtime.builtMatch = false;
       if (runtime.draftId !== null) {
         try {
           const nextDraft = await loadDraft(config, runtime.draftId);
@@ -1344,7 +1388,7 @@ export async function hydrateCms(config = {}) {
       }
       runtime.stale = false;
       applyCmsToDom(runtime.store, config, root, "live");
-      emit("kcms:hydrated", { store: runtime.store, reason: "live", draftId: runtime.draftId });
+      emit("kcms:hydrated", { store: runtime.store, reason: "live", draftId: runtime.draftId, builtMatch: false });
       return next;
     },
     stop() {
@@ -1386,20 +1430,28 @@ export async function hydrateCms(config = {}) {
   };
   // The HTML already shows the defaults: patch only the sections with published overrides (or active draft sections),
   // minus those the cache already painted with the same entry, plus cached sections the server no longer overrides
-  // (back to defaults). A failed read keeps what the cache painted. When `result.builtMatch` is true, the static HTML
-  // already matches the live manifest; only restore painted cached sections whose keys no longer match.
-  const changedSet = new Set(
-    Object.keys(result.overrides).filter(
-      (id) => !(painted.includes(id) && reusable(cached, id, result.manifest.sections[id])),
-    ),
-  );
-  if (loadedDraft) for (const id of Object.keys(loadedDraft.sections)) changedSet.add(id);
-  if (result.builtMatch) {
-    for (const id of painted) if (!reusable(cached, id, result.manifest.sections[id])) changedSet.add(id);
-  } else if (result.available && result.errors.length === 0) {
-    for (const id of painted) if (!Object.hasOwn(result.overrides, id)) changedSet.add(id);
+  // (back to defaults). A failed read keeps what the cache painted. When `result.builtMatch` is true, the page already
+  // shows the live content (the baked HTML, plus cached sections under the same keys), so nothing is patched: without
+  // `builtContent` the store holds only the defaults, which must never be painted over it.
+  /** @type {string[]} */
+  let changed = [];
+  if (!result.builtMatch) {
+    const changedSet = new Set(
+      Object.keys(result.overrides).filter(
+        (id) => !(painted.includes(id) && reusable(cached, id, result.manifest.sections[id])),
+      ),
+    );
+    if (loadedDraft) for (const id of Object.keys(loadedDraft.sections)) changedSet.add(id);
+    if (result.available && result.errors.length === 0) {
+      for (const id of painted) if (!Object.hasOwn(result.overrides, id)) changedSet.add(id);
+      // A section baked into the HTML and reset since the build still shows its baked content: back to defaults.
+      // An authoritative site has no built-in defaults to go back to.
+      const builtSections = isPlainObject(config.builtManifest) ? config.builtManifest.sections : null;
+      if (!config.authoritative && isPlainObject(builtSections))
+        for (const id of Object.keys(builtSections)) if (!Object.hasOwn(result.overrides, id)) changedSet.add(id);
+    }
+    changed = [...changedSet];
   }
-  const changed = [...changedSet];
   if (changed.length) applyCmsToDom(runtime.store, config, root, "load", changed);
   if (typeof window !== "undefined" && window.parent && window.parent !== window) {
     stopPreview = connectPreviewReceiver(runtime);
@@ -1438,6 +1490,6 @@ export async function hydrateCms(config = {}) {
     if (me.signedIn && me.canControl) runtime.startLive();
   }
   if (typeof globalThis !== "undefined") globalThis.__kitshnCms = runtime;
-  emit("kcms:hydrated", { store: runtime.store, reason: "load", draftId: runtime.draftId });
+  emit("kcms:hydrated", { store: runtime.store, reason: "load", draftId: runtime.draftId, builtMatch: runtime.builtMatch });
   return runtime;
 }

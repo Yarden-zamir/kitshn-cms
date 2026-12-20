@@ -50,6 +50,49 @@ await hydrateCms(config);
 await initCmsEditor(config);
 ```
 
+### Lighter public pages
+
+`kitshn-cms/widgets.css` holds only the slideshow, lightbox and YouTube facade styles. Import it on public pages and
+load `kitshn-cms/styles.css` with the editor, only for a signed-in editor or a `?draft=` view. Vite and Astro hoist
+even a dynamic CSS import into the page's static CSS, so import the stylesheet as `?url` and inject the `<link>`:
+
+```js
+import "kitshn-cms/widgets.css";
+
+async function loadEditor(config) {
+  const { default: href } = await import("kitshn-cms/styles.css?url");
+  const link = Object.assign(document.createElement("link"), { rel: "stylesheet", href });
+  document.head.append(link);
+  const { initCmsEditor } = await import("kitshn-cms/editor");
+  await initCmsEditor(config);
+}
+```
+
+A slideshow can defer its hidden photos: give each hidden slide's `<img>` a `data-src` and no `src`. The slideshow
+promotes the active slide, the next one and any slide whose dot or arrow is hovered or focused. A `src` already set
+always wins over `data-src`, and hydration drops `data-src` whenever it sets or clears a photo.
+
+### Skip the reads the build already did
+
+When the build bakes live content into the HTML with `fetchLiveCmsContent`, pass its `manifest` as `builtManifest`.
+If the live manifest still names the same immutable sections, `hydrateCms` reads only the manifest and patches
+nothing (`runtime.builtMatch` and the `kcms:hydrated` detail's `builtMatch` are true). This works with `cache: false`.
+It does not apply to a `?draft=` view, `previewMode`, a tab whose session cache painted another publish, or
+`runtime.refresh()`, which always read the sections.
+
+```js
+await hydrateCms({ ...config, builtManifest: build.manifest, builtContent: build.content });
+```
+
+`builtContent` (the build's `content`) is optional. With it, `runtime.store` holds the live content on a build
+match. Without it, which keeps the JSON out of client JS, `runtime.store` holds only the defaults while the page
+keeps the baked content, so code that needs the values must read them from the page or wait for a refresh. Never
+pass the manifest of a build that baked a draft, such as a PR preview built with `draftId`. Its HTML differs from
+the live content that manifest names.
+
+On a site that is not `authoritative`, a section the build baked and an editor has since reset is patched back to
+its defaults.
+
 For a full-page Studio, add `/admin/index.html`:
 
 ```js
@@ -148,6 +191,7 @@ Each value is `sectionId:path`. Paths use dots, `[n]` and `[key=value]`: `galler
 - **Live store (`cms`):** One `manifest` row (`{ version, updatedAt, sections: { <sectionId>: <rowId> } }`) plus immutable `sec-<sectionId>-<stamp>` rows (`<= 240 KiB` each, under kitshn's 256 KiB row limit). Publishes write new rows create-only, swap `manifest` with `ifRevision`, then delete superseded rows.
 - **Draft store (`cms_drafts`):** One metadata row `draft-<slug>` (`{ id, title, baseRevision, schemaVersion, code?, sections?, sectionKeys?, updatedAt }`) plus immutable `dsec-<slug>-<sec>-<stamp>` rows (`<= 240 KiB`). `loadDraft` resolves both `sectionKeys` (browser/large-safe writes) and inline `sections` (1-call agent writes), with `sectionKeys` taking precedence. `publishDraft` refuses with `{ ok: false, reason: "base_changed" }` if live `cms` changed since `baseRevision` unless `{ force: true }` is passed.
 - **Session cache:** Tabs cache published live overrides in `sessionStorage` (`kcms:cache:v1:col:<collection>` or `kcms:cache:v1:kv`) for instant paint before manifest revalidation. Active drafts (`?draft=<slug>`) and `previewMode` never read or write the live cache.
+- **Build match:** With `builtManifest`, an unchanged live manifest costs one manifest read and no section reads or patches. A cached paint of another publish falls back to the normal read, so the page never shows stale or empty content.
 - **Images & HEIC:** Browser uploads resize to at most 1600 px and encode to WebP (or JPEG). HEIC/HEIF photos decode natively on Safari or lazily via `libheif-js` WASM on Chrome/Firefox/Android. Use **Settings → Clean unused uploads** to delete R2 uploads not referenced by live `cms` or any draft.
 
 ## Security
@@ -173,6 +217,7 @@ Each value is `sectionId:path`. Paths use dots, `[n]` and `[key=value]`: `galler
 | `kitshn-cms/inbox` | `whatsappUrl`, `mailtoUrl`, `parseItems`, `filterRows`, `foldText` |
 | `kitshn-cms` | Everything above except `kitshn-cms/fetch` |
 | `kitshn-cms/styles.css` | Scoped `.kcms-*` styles; brand them with `--cms-accent` and `--cms-accent-2` |
+| `kitshn-cms/widgets.css` | The public widget subset of `styles.css`: slideshow, lightbox (with its scroll lock) and YouTube facades |
 
 For agent workflows (`site.rows_mutate`, `cms_submissions`, uploads and PR preview links), read [SKILL.md](./SKILL.md).
 

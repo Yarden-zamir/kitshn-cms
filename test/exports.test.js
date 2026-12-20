@@ -87,3 +87,10 @@ test("styles.css and widgets.css stay scoped to kcms classes and data-cms attrib
         assert.ok(/kcms|data-cms/.test(sel), `${file} unscoped selector: ${sel}`);
   }
 });
+
+test("widgets.css carries the lightbox scroll lock, so public pages without styles.css still lock scrolling", () => {
+  const strip = (file) => readFileSync(join(src, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const lock = /(^|[},])\s*html\.kcms-lb-open\s*[,{][^}]*overflow:\s*hidden/;
+  assert.match(strip("styles.css"), lock);
+  assert.match(strip("widgets.css"), lock);
+});

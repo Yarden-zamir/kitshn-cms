@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { dirOf, resolveLocale, STRINGS, translate } from "../src/i18n.js";
-import { initSlideshow, parseYouTubeId, youTubeEmbedUrl, youTubeThumbnailUrl } from "../src/widgets.js";
+import { applyCmsToDom } from "../src/hydrate.js";
+import { initSlideshow, lightboxEntry, parseYouTubeId, youTubeEmbedUrl, youTubeThumbnailUrl } from "../src/widgets.js";
 import { installTestDom } from "./helpers/interactive-dom.js";
 
 test("parseYouTubeId accepts ids and common URL shapes only", () => {
@@ -60,6 +61,98 @@ test("initSlideshow promotes deferred data-src only for active and upcoming slid
     assert.equal(img2.getAttribute("src"), "/images/hero-3.webp");
     assert.equal(img2.getAttribute("data-src"), null);
     handle.destroy();
+  } finally {
+    env.restore();
+  }
+});
+
+
+/** A slideshow root of figures, one `<img>` each with the given attributes. */
+function slideshowDom(doc, imgAttrs) {
+  const mk = (tag, attrs = {}, children = []) => {
+    const node = doc.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    for (const c of children) node.appendChild(c);
+    return node;
+  };
+  const imgs = imgAttrs.map((attrs) => mk("img", attrs));
+  const root = mk(
+    "section",
+    { "data-autoplay": "false" },
+    imgs.map((img, i) => mk("figure", { "data-slide": "", ...(i === 0 ? { class: "is-active" } : {}) }, [img])),
+  );
+  doc.body.appendChild(root);
+  return { root, imgs };
+}
+
+test("a deferred data-src never overwrites a src that hydration set, nor brings back a cleared photo", () => {
+  const env = installTestDom();
+  try {
+    const { root, imgs } = slideshowDom(env.doc, [
+      { src: "/images/hero-1.webp" },
+      { "data-src": "/images/old-2.webp", "data-cms-image": "home:slides[1]" },
+      { "data-src": "/images/old-3.webp", "data-cms-image": "home:slides[2]" },
+      { src: "/images/hero-4.webp", "data-src": "/images/old-4.webp" },
+    ]);
+    // Hydration replaces slide 2's photo and deletes slide 3's before the slideshow shows them.
+    applyCmsToDom({ home: { slides: [null, { src: "/_kitshn/uploads/new-2" }, { src: "" }] } }, {}, root);
+    assert.equal(imgs[1].getAttribute("src"), "/_kitshn/uploads/new-2");
+    assert.equal(imgs[1].hasAttribute("data-src"), false, "setting a photo drops the deferred one");
+    assert.equal(imgs[2].hasAttribute("src"), false);
+    assert.equal(imgs[2].hasAttribute("data-src"), false, "clearing a photo drops the deferred one");
+
+    const handle = initSlideshow(root, { autoplay: false });
+    for (let i = 0; i < 4; i++) handle.next();
+    assert.equal(imgs[1].getAttribute("src"), "/_kitshn/uploads/new-2", "the hydrated photo stays");
+    assert.equal(imgs[2].hasAttribute("src"), false, "the deleted photo stays deleted");
+    assert.equal(imgs[3].getAttribute("src"), "/images/hero-4.webp", "an existing src wins over data-src");
+    assert.equal(imgs[3].hasAttribute("data-src"), false, "data-src is dropped once handled");
+    handle.destroy();
+  } finally {
+    env.restore();
+  }
+});
+
+test("hovering or focusing a dot loads that slide's deferred photo before the click", () => {
+  const env = installTestDom();
+  try {
+    const { root, imgs } = slideshowDom(env.doc, [
+      { src: "/images/hero-1.webp" },
+      { "data-src": "/images/hero-2.webp" },
+      { "data-src": "/images/hero-3.webp" },
+      { "data-src": "/images/hero-4.webp" },
+      { "data-src": "/images/hero-5.webp" },
+    ]);
+    const handle = initSlideshow(root, { autoplay: false });
+    const dots = root.querySelector(".kcms-slideshow-dots").children;
+    assert.equal(dots.length, 5);
+    dots[2].dispatchEvent({ type: "pointerenter", bubbles: false });
+    assert.equal(imgs[2].getAttribute("src"), "/images/hero-3.webp");
+    assert.equal(imgs[1].getAttribute("src"), null, "only the hovered dot's slide");
+    dots[3].dispatchEvent({ type: "focus", bubbles: false });
+    assert.equal(imgs[3].getAttribute("src"), "/images/hero-4.webp");
+    assert.equal(imgs[4].getAttribute("src"), null);
+    handle.destroy();
+  } finally {
+    env.restore();
+  }
+});
+
+test("lightboxEntry opens a deferred slide's photo from data-src", () => {
+  const env = installTestDom();
+  try {
+    const doc = env.doc;
+    const img = doc.createElement("img");
+    img.setAttribute("data-src", "/images/hero-2.webp");
+    img.setAttribute("alt", "Workshop");
+    const item = doc.createElement("figure");
+    item.setAttribute("data-lightbox-item", "");
+    item.appendChild(img);
+    const entry = lightboxEntry(item);
+    assert.equal(entry.src, "/images/hero-2.webp");
+    assert.equal(entry.caption, "Workshop");
+    img.setAttribute("src", "/images/hero-2-live.webp");
+    assert.equal(lightboxEntry(item).src, "/images/hero-2-live.webp", "a set src still wins");
   } finally {
     env.restore();
   }

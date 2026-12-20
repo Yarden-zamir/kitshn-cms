@@ -1,6 +1,7 @@
-/* kitshn-cms: lightweight public widget styles (slideshow, lightbox, YouTube facades).
-   Load this on public pages so anonymous visitors skip the full Studio stylesheet; load `kitshn-cms/styles.css`
-   lazily with `kitshn-cms/editor` when editing or viewing a draft. */
+/* kitshn-cms/widgets.css: the public widget styles (slideshow, lightbox and its scroll lock, YouTube facades), a
+   subset of `kitshn-cms/styles.css`. Import it on public pages so visitors skip the Studio stylesheet, and add
+   `kitshn-cms/styles.css` only when the editor loads. With Vite or Astro, import that one as `?url` and append a
+   `<link rel="stylesheet">` yourself: a bundler hoists a plain dynamic CSS import into the page's static CSS. */
 
 .kcms-lb {
   --kcms-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans Hebrew", "Helvetica Neue", Arial, sans-serif;
@@ -16,6 +17,11 @@
 .kcms-lb[hidden],
 .kcms-lb [hidden] {
   display: none !important;
+}
+
+/* The page behind an open lightbox does not scroll. */
+html.kcms-lb-open {
+  overflow: hidden;
 }
 
 /* ------------------------------------------------------------------------------------------------------------

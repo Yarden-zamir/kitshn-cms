@@ -64,6 +64,19 @@ function button(doc, className, label, iconName) {
 // Slideshow
 
 /**
+ * Promotes deferred `img[data-src]` on a slide into `src`, so hidden slides never compete with the initial paint. A
+ * `src` already set (by hydration, say) wins: the deferred source may name an older photo.
+ */
+function promoteSlide(slide) {
+  if (!slide || typeof slide.querySelectorAll !== "function") return;
+  for (const img of slide.querySelectorAll("img[data-src]")) {
+    const deferred = img.getAttribute("data-src");
+    if (deferred && !img.getAttribute("src")) img.setAttribute("src", deferred);
+    img.removeAttribute("data-src");
+  }
+}
+
+/**
  * A crossfade slideshow over `[data-slide]` children of root. Reuses `[data-slide-prev]`, `[data-slide-next]` and
  * `[data-slide-dots]` when present, otherwise creates them. `data-interval` (ms) and `data-autoplay="false"` on root
  * configure it, as do the options.
@@ -119,6 +132,10 @@ export function initSlideshow(root, options = {}) {
     dots.replaceChildren(
       ...slides.map((_, i) => {
         const dot = button(doc, "kcms-slideshow-dot", t("slide", { n: i + 1 }));
+        // Warm the target slide before the click, so a jump past the neighbors shows no pop-in.
+        const warm = () => promoteSlide(slides[i]);
+        dot.addEventListener("pointerenter", warm);
+        dot.addEventListener("focus", warm);
         dot.addEventListener("click", () => {
           goTo(i);
           restart();
@@ -132,18 +149,6 @@ export function initSlideshow(root, options = {}) {
   let timer = null;
   let preloadTimer = null;
   let paused = false;
-
-  /** Promotes deferred `img[data-src]` on a slide into `src` so hidden slides never compete with initial paint. */
-  function promoteSlide(slide) {
-    if (!slide || typeof slide.querySelectorAll !== "function") return;
-    for (const img of slide.querySelectorAll("img[data-src]")) {
-      const deferred = img.getAttribute("data-src");
-      if (deferred) {
-        img.setAttribute("src", deferred);
-        img.removeAttribute("data-src");
-      }
-    }
-  }
 
   function scheduleNextPreload() {
     if (preloadTimer) clearTimeout(preloadTimer);
@@ -263,6 +268,8 @@ export function lightboxEntry(el) {
     (el.tagName === "A" ? el.getAttribute("href") : null) ||
     img?.currentSrc ||
     img?.getAttribute("src") ||
+    // A slide not shown yet keeps its photo deferred.
+    img?.getAttribute("data-src") ||
     "";
   const caption = el.getAttribute("data-caption") ?? img?.getAttribute("alt") ?? "";
   return { src, caption, alt: img?.getAttribute("alt") || caption, serial: el.getAttribute("data-serial") ?? null, el };

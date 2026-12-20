@@ -51,6 +51,10 @@ const { content, manifestRevision } = await fetchLiveCmsContent({
 });
 ```
 
+For fast public pages:
+- Import `kitshn-cms/widgets.css` on public pages and load `kitshn-cms/styles.css` only with the editor. Under Vite or Astro, import it as `kitshn-cms/styles.css?url` and append a `<link rel="stylesheet">`; a plain dynamic CSS import is hoisted into the static page CSS.
+- Pass the build's live `manifest` as `builtManifest` (and optionally `content` as `builtContent`) to `hydrateCms`, so an unchanged site costs one manifest read. Never pass a manifest from a build that used `draftId`, such as a PR preview: its HTML shows the draft, not the content the manifest names.
+
 ## 2. Choose how to propose or stage content changes
 
 1. **You only have `use` (or the user asked for a reviewable proposal):** Write a row to `cms_submissions` with `site.rows_mutate`.
