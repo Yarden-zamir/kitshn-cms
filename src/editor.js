@@ -85,6 +85,8 @@ const AUTOSAVE_PREFIX = "kcms:autosave:v1:";
 const NEAR_LIMIT_BYTES = Math.floor(MAX_SECTION_BYTES * 0.75);
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const RELATIVE_PATH_RE = /^\/(?!\/)[^\u0000-\u001F\u007F\\]*$/;
+/** How long a linked draft preview may take to send kcms:preview-ready before the hint offers "Open directly". */
+const PREVIEW_SLOW_MS = 7000;
 const SUPPORTED_UI_LOCALES = ["en", "he", "ar"];
 
 const isAuthErr = (error) =>
@@ -1041,20 +1043,20 @@ function createLinkedDraftPreview({ host, config, t, param = "draft", getDraft, 
       { class: "kcms-preview-hint", hidden: true, role: "status" },
       h("span", { text: t("previewSlowHint") }),
       directOpenLink,
+      // An older preview build never sends kcms:preview-ready, so a visitor whose frame did load can dismiss the hint.
       btn(t("close"), () => {
         if (hintBar) hintBar.hidden = true;
-      }, { icon: "close", iconOnly: true, variant: "quiet" }),
+      }, { icon: "close", iconOnly: true, variant: "quiet", class: "kcms-preview-hint-close" }),
     );
     iframe = h("iframe", {
       class: "kcms-draft-preview-frame",
       src,
       title: title || t("livePreview"),
     });
-    // A loaded frame is visibly there even when its ready message is late or never comes (older preview builds).
+    // The frame fires load even when framing is refused, the network fails or Access shows its sign-in page, so load
+    // only lifts the cover. The slow hint and its "Open directly" link stay armed until kcms:preview-ready.
     iframe.addEventListener("load", () => {
-      clearSlowTimer();
       if (loadingCover) loadingCover.hidden = true;
-      if (hintBar) hintBar.hidden = true;
     });
     wrap = h("div", { class: "kcms-draft-preview-wrap" }, hintBar, loadingCover, iframe);
     host.prepend(wrap);
@@ -1133,7 +1135,7 @@ function createLinkedDraftPreview({ host, config, t, param = "draft", getDraft, 
       slowTimer = 0;
       if (!ready && hintBar) hintBar.hidden = false;
       if (loadingCover) loadingCover.hidden = true;
-    }, 4000);
+    }, PREVIEW_SLOW_MS);
   }
 
   function sync() {
@@ -4561,18 +4563,37 @@ function writePillCollapsed(key, collapsed) {
 }
 
 /**
- * Appends pill to host with a hide button, plus a small edge tab that brings it back. The tab sits mid-height on the
- * inline-end edge, clear of a site's top navbar and bottom call-to-action bar. The choice lasts for the tab session.
+ * Appends pill to host with a hide button, plus a small edge tab that brings it back. The tab sits low on the
+ * inline-end edge, above a site's bottom call-to-action bar and below mid-height lightbox and slideshow arrows. The
+ * choice lasts for the tab session.
  */
 function mountCollapsiblePill(host, pill, { t, chipLabel, storageKey }) {
-  const chip = h("button", { type: "button", class: "kcms-public-pill-chip", title: t("showBanner") }, h("span", { text: chipLabel }));
-  const hideBtn = btn(t("hideBanner"), () => setCollapsed(true, true), { icon: "close", iconOnly: true, variant: "quiet", class: "kcms-public-pill-close" });
+  if (!pill.id) pill.id = `kcms-pill-${storageKey.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+  const chip = h(
+    "button",
+    {
+      type: "button",
+      class: "kcms-public-pill-chip",
+      title: t("showBanner"),
+      attrs: { "aria-label": `${chipLabel} — ${t("showBanner")}`, "aria-controls": pill.id, "aria-expanded": "false" },
+    },
+    h("span", { text: chipLabel, attrs: { "aria-hidden": "true" } }),
+  );
+  const hideBtn = btn(t("hideBanner"), () => setCollapsed(true, true), {
+    icon: "close",
+    iconOnly: true,
+    variant: "quiet",
+    class: "kcms-public-pill-close",
+    attrs: { "aria-controls": pill.id, "aria-expanded": "true" },
+  });
   chip.addEventListener("click", () => setCollapsed(false, true));
   pill.append(hideBtn);
   host.append(pill, chip);
   function setCollapsed(collapsed, moveFocus) {
     pill.hidden = collapsed;
     chip.hidden = !collapsed;
+    chip.setAttribute("aria-expanded", String(!collapsed));
+    hideBtn.setAttribute("aria-expanded", String(!collapsed));
     writePillCollapsed(storageKey, collapsed);
     if (moveFocus) (collapsed ? chip : hideBtn).focus();
   }

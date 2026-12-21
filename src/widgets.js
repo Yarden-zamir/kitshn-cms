@@ -331,12 +331,9 @@ export function initLightbox(options = {}) {
   top.append(counter, zoomBtn, closeBtn);
   const prevBtn = button(doc, "kcms-lb-btn kcms-lb-nav kcms-lb-prev", t("previous"), "prev");
   const nextBtn = button(doc, "kcms-lb-btn kcms-lb-nav kcms-lb-next", t("next"), "next");
-  // The caption box lets taps through (CSS); only its text takes them, so the arrows over its padding stay tappable.
+  // The arrows stack above the caption (CSS z-index), so they win taps over its padding; the caption keeps its own taps.
   const caption = doc.createElement("div");
   caption.className = "kcms-lb-caption";
-  const captionText = doc.createElement("span");
-  captionText.className = "kcms-lb-caption-text";
-  caption.appendChild(captionText);
   lb.append(stage, top, prevBtn, nextBtn, caption);
   doc.body.appendChild(lb);
 
@@ -378,7 +375,7 @@ export function initLightbox(options = {}) {
     if (entry.serial) parts.push(bidi(doc, entry.serial, null));
     if (multi) parts.push(bidi(doc, t("counter", { index: index + 1, total: entries.length }), "ltr"));
     counter.replaceChildren(...parts.flatMap((part, i) => (i ? [" · ", part] : [part])));
-    captionText.textContent = entry.caption || "";
+    caption.textContent = entry.caption || "";
     caption.hidden = !entry.caption;
     prevBtn.hidden = !multi;
     nextBtn.hidden = !multi;

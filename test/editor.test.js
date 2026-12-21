@@ -550,12 +550,19 @@ test("anonymous ?draft= pill hides into an edge tab and comes back, so the live-
   assert.equal(pill.hidden, true, "hiding keeps the pill in the page");
   assert.equal(chip.hidden, false);
   assert.equal(chip.textContent, "Draft");
+  assert.equal(chip.getAttribute("aria-label"), "Draft — Show banner", "the tab says what it does");
+  assert.equal(chip.getAttribute("aria-expanded"), "false");
+  assert.ok(pill.id, "the pill has an id for aria-controls");
+  assert.equal(chip.getAttribute("aria-controls"), pill.id);
+  assert.equal(pill.querySelector(".kcms-public-pill-close").getAttribute("aria-controls"), pill.id);
   assert.equal(env.doc.activeElement, chip, "focus moves to the tab that restores it");
   assert.equal(mem.get("kcms:pill-collapsed:draft:spring"), "1");
 
   chip.click();
   assert.equal(pill.hidden, false);
   assert.equal(chip.hidden, true);
+  assert.equal(chip.getAttribute("aria-expanded"), "true");
+  assert.equal(pill.querySelector(".kcms-public-pill-close").getAttribute("aria-expanded"), "true");
   assert.equal(mem.has("kcms:pill-collapsed:draft:spring"), false);
   ctrl.destroy();
 });
@@ -582,8 +589,36 @@ test("previewMode banner on a PR preview host can be hidden and restored, and st
   second.destroy();
 });
 
-test("linked draft preview: load clears the slow hint, the live page behind is inert, and the title follows the frame", async () => {
+test("linked draft preview: kcms:preview-ready cancels the slow hint before it shows and hides a hint already shown", async (t) => {
   setupBrowserEnv("https://site.example/?draft=spring");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  env.win.parent = env.win;
+  setKitshnSdk(createMockSdk({ me: ANON }));
+  await saveDraft(catalogConfig, { id: "spring", title: "Spring", code: { previewUrl: "https://pr-4.example.com/" } });
+
+  const ctrl = await initCmsEditor(catalogConfig);
+  const doc = env.doc;
+  const frame = doc.querySelector(".kcms-draft-preview-frame");
+  const hint = doc.querySelector(".kcms-preview-hint");
+  frame.contentWindow = { postMessage() {} };
+  const ready = () => env.win.dispatchEvent({ type: "message", origin: "https://pr-4.example.com", source: frame.contentWindow, data: { type: "kcms:preview-ready", path: "/" } });
+
+  frame.dispatchEvent({ type: "load", bubbles: false });
+  ready();
+  assert.equal(doc.querySelector(".kcms-draft-preview-loading").hidden, true);
+  t.mock.timers.tick(10000);
+  assert.equal(hint.hidden, true, "ready cancels the slow hint");
+
+  // A late ready also hides a hint that already appeared.
+  hint.hidden = false;
+  ready();
+  assert.equal(hint.hidden, true);
+  ctrl.destroy();
+});
+
+test("linked draft preview: load lifts only the cover, the slow hint waits for ready, the live page behind is inert, and the title follows the frame", async (t) => {
+  setupBrowserEnv("https://site.example/?draft=spring");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   env.win.parent = env.win;
   const doc = env.doc;
   doc.title = "Live site";
@@ -602,10 +637,28 @@ test("linked draft preview: load clears the slow hint, the live page behind is i
   assert.equal(wrapHost.hasAttribute("inert"), false, "the frame and pill stay reachable");
 
   const hint = doc.querySelector(".kcms-preview-hint");
+  const cover = doc.querySelector(".kcms-draft-preview-loading");
   assert.equal(hint.textContent.includes("longer than usual to load"), true, "the hint never mentions sign-in");
-  hint.hidden = false;
+  assert.equal(hint.hidden, true);
+  assert.equal(cover.hidden, false);
+
+  // Blocked framing, network errors and an Access sign-in page all fire load too, so load must not disarm the hint.
   frame.dispatchEvent({ type: "load", bubbles: false });
-  assert.equal(hint.hidden, true, "a loaded frame clears the slow hint without kcms:preview-ready");
+  assert.equal(cover.hidden, true, "a loaded frame lifts the cover");
+  assert.equal(hint.hidden, true, "the hint waits for its threshold");
+  t.mock.timers.tick(6999);
+  assert.equal(hint.hidden, true);
+  t.mock.timers.tick(1);
+  assert.equal(hint.hidden, false, "without kcms:preview-ready the hint still appears after load");
+  const direct = hint.querySelector("a");
+  assert.equal(direct.getAttribute("href"), "https://pr-4.example.com/", "the hint offers Open directly");
+  assert.equal(direct.getAttribute("target"), "_blank");
+
+  // An older preview build that loaded but never sends ready: the visitor dismisses the hint.
+  const dismiss = hint.querySelector(".kcms-preview-hint-close");
+  assert.equal(dismiss.getAttribute("aria-label"), "Close");
+  dismiss.click();
+  assert.equal(hint.hidden, true, "the dismiss button hides the hint");
 
   const posted = [];
   frame.contentWindow = { postMessage: (msg, origin) => posted.push([msg.type, origin]) };
@@ -614,6 +667,7 @@ test("linked draft preview: load clears the slow hint, the live page behind is i
   assert.deepEqual(posted[0], ["kcms:preview-apply", "https://pr-4.example.com"]);
   env.win.dispatchEvent({ type: "message", origin: "https://pr-4.example.com", source: frame.contentWindow, data: { type: "kcms:preview-ready", path: "/" } });
   assert.equal(doc.title, "About · Spring", "an older preview build without a title leaves it alone");
+  assert.equal(hint.hidden, true);
 
   ctrl.destroy();
   assert.equal(siteMain.hasAttribute("inert"), false, "teardown restores the live page");

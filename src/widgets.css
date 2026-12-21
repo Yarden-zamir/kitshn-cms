@@ -283,11 +283,6 @@ html.kcms-lb-open {
   font-size: 15px;
   line-height: 1.5;
   text-align: center;
-  pointer-events: none;
-}
-
-.kcms-lb-caption-text {
-  pointer-events: auto;
 }
 
 @media (max-width: 640px) {

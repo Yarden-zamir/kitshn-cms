@@ -201,7 +201,7 @@ test("lightbox counter keeps an LTR count on RTL pages, so photo 1 of 4 reads 1 
       assert.equal(count.getAttribute("dir"), "ltr");
       assert.equal(count.textContent, "1 / 4");
       assert.equal(env.doc.querySelector(".kcms-lb").getAttribute("dir"), "rtl");
-      assert.equal(env.doc.querySelector(".kcms-lb-caption-text").textContent, "כיתוב", "caption text sits in the tappable span");
+      assert.equal(env.doc.querySelector(".kcms-lb-caption").textContent, "כיתוב");
 
       lb.open([{ src: "/a.jpg", serial: "#12" }, { src: "/b.jpg", serial: "#13" }], 1);
       assert.equal(counter.textContent, "#13 · 2 / 2");

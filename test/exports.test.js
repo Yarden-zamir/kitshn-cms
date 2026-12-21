@@ -108,7 +108,7 @@ function prop(decls, name) {
   return m ? m[1].trim() : null;
 }
 
-test("lightbox arrows sit above the caption and the caption never takes their taps, in both stylesheets", () => {
+test("lightbox arrows stack above the caption, which keeps its own taps, in both stylesheets", () => {
   for (const file of ["styles.css", "widgets.css"]) {
     const css = readFileSync(join(src, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     const zOf = (sel) => cssRules(css, sel).map((d) => prop(d, "z-index")).filter(Boolean).map(Number);
@@ -116,10 +116,17 @@ test("lightbox arrows sit above the caption and the caption never takes their ta
     const caption = zOf(".kcms-lb-caption");
     assert.ok(nav.length && caption.length, file);
     assert.ok(Math.min(...nav) > Math.max(...caption), `${file}: .kcms-lb-nav z-index ${nav} must exceed .kcms-lb-caption ${caption}`);
-    const captionPe = cssRules(css, ".kcms-lb-caption").map((d) => prop(d, "pointer-events")).filter(Boolean);
-    assert.deepEqual(captionPe, ["none"], `${file}: .kcms-lb-caption lets taps through`);
-    assert.equal(prop(cssRules(css, ".kcms-lb-caption-text")[0] ?? "", "pointer-events"), "auto", `${file}: caption text stays selectable`);
+    assert.doesNotMatch(css, /\.kcms-lb-caption[^{]*\{[^}]*pointer-events:\s*none/, `${file}: the caption keeps its taps, so near misses never fall through and close the lightbox`);
     assert.equal(prop(cssRules(css, ".kcms-lb-count")[0] ?? "", "direction"), "ltr", `${file}: count reads LTR`);
     assert.match(css, /\.kcms-lb-count,\s*\.kcms-lb-serial\s*\{[^}]*unicode-bidi:\s*isolate/, `${file}: count and serial are isolated`);
   }
+});
+
+test("the collapsed pill tab sits low on the edge, clear of mid-height lightbox arrows and bottom bars", () => {
+  const css = readFileSync(join(src, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const [chip] = cssRules(css, ".kcms-root .kcms-public-pill-chip");
+  assert.ok(chip);
+  assert.equal(prop(chip, "top"), "auto");
+  assert.equal(prop(chip, "bottom"), "calc(88px + env(safe-area-inset-bottom))");
+  assert.equal(prop(chip, "transform"), "none");
 });

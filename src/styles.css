@@ -2436,11 +2436,6 @@ html[data-cms-editing="true"] .kcms-editing-target {
   font-size: 15px;
   line-height: 1.5;
   text-align: center;
-  pointer-events: none;
-}
-
-.kcms-lb-caption-text {
-  pointer-events: auto;
 }
 
 @media (max-width: 640px) {
@@ -2715,14 +2710,18 @@ html.kcms-draft-preview-active {
   color: #fff;
 }
 
-/* The collapsed pill: a small tab mid-height on the inline-end edge, clear of site navbars and bottom bars. */
+/*
+ * The collapsed pill: a small tab low on the inline-end edge. 88px clears a site's bottom call-to-action bar (up to
+ * 76px on phones) and stays well below the mid-height arrows of a framed preview's lightbox or slideshow.
+ */
 .kcms-root .kcms-public-pill-chip {
   appearance: none;
   position: fixed;
   z-index: var(--kcms-z);
-  top: 50%;
+  top: auto;
+  bottom: calc(88px + env(safe-area-inset-bottom));
   inset-inline-end: 0;
-  transform: translateY(-50%);
+  transform: none;
   display: inline-flex;
   align-items: center;
   min-height: 36px;
