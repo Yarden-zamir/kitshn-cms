@@ -63,7 +63,7 @@ PR preview deployments run on separate isolated hosts with no production `SiteDO
 │ • Authenticated owner (`control`)         │       data, baseOrigin, draftId }          │ • previewMode: true                      │
 │ • Reads/writes production SiteDO + R2     │                                            │ • trustedPreviewOrigins: [prod origin]   │
 │ • Verifies event.origin === targetOrigin  │ ◄── { type: "kcms:preview-ready",     ──── │ • Verifies origin ∈ trusted AND          │
-│   AND event.source === iframe.contentWin  │       path, schemaVersion }                │   event.source === window.parent         │
+│   AND event.source === iframe.contentWin  │       path, schemaVersion, title? }        │   event.source === window.parent         │
 └───────────────────────────────────────────┘                                            │ • Rewrites /_kitshn/uploads/... -> prod  │
                                                                                          └──────────────────────────────────────────┘
 ```

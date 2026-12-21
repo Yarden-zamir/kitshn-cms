@@ -907,6 +907,31 @@ export function createCmsSession(config = {}) {
 // ---------------------------------------------------------------------------------------------------------------
 // Full-viewport linked redesign draft preview (`/?draft=<slug>` with `code.previewUrl`)
 
+/** A preview page's title from `kcms:preview-ready`, as plain single-line text; null when absent (older builds). */
+function previewTitle(raw) {
+  if (typeof raw !== "string") return null;
+  const text = raw.replace(/[\u0000-\u001F\u007F]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+  return text || null;
+}
+
+/**
+ * Marks every `<body>` child except keep as `inert`. Elements that were already inert are left alone, so the
+ * returned restore function only clears what this call set.
+ */
+function inertOutside(keep) {
+  const body = typeof document !== "undefined" ? document.body : null;
+  if (!body) return () => {};
+  const changed = [];
+  for (const el of [...body.children]) {
+    if (el === keep || el.hasAttribute("inert")) continue;
+    el.setAttribute("inert", "");
+    changed.push(el);
+  }
+  return () => {
+    for (const el of changed) el.removeAttribute("inert");
+  };
+}
+
 function createLinkedDraftPreview({ host, config, t, param = "draft", getDraft, getStore, getDraftId, onRemotePick, onSubpathChange }) {
   let wrap = null;
   let iframe = null;
@@ -920,6 +945,8 @@ function createLinkedDraftPreview({ host, config, t, param = "draft", getDraft, 
   let inlineEnabled = false;
   let slowTimer = 0;
   let onMessage = null;
+  let restoreInert = null;
+  let hostTitle = null;
 
   const clearSlowTimer = () => {
     if (slowTimer) {
@@ -985,6 +1012,10 @@ function createLinkedDraftPreview({ host, config, t, param = "draft", getDraft, 
     currentHref = null;
     targetOrigin = null;
     ready = false;
+    restoreInert?.();
+    restoreInert = null;
+    if (hostTitle !== null && typeof document !== "undefined") document.title = hostTitle;
+    hostTitle = null;
     if (typeof document !== "undefined") document.documentElement.classList.remove("kcms-draft-preview-active");
   }
 
@@ -1019,12 +1050,19 @@ function createLinkedDraftPreview({ host, config, t, param = "draft", getDraft, 
       src,
       title: title || t("livePreview"),
     });
+    // A loaded frame is visibly there even when its ready message is late or never comes (older preview builds).
     iframe.addEventListener("load", () => {
+      clearSlowTimer();
       if (loadingCover) loadingCover.hidden = true;
+      if (hintBar) hintBar.hidden = true;
     });
     wrap = h("div", { class: "kcms-draft-preview-wrap" }, hintBar, loadingCover, iframe);
     host.prepend(wrap);
-    if (typeof document !== "undefined") document.documentElement.classList.add("kcms-draft-preview-active");
+    if (typeof document !== "undefined") {
+      document.documentElement.classList.add("kcms-draft-preview-active");
+      // The live page behind the full-viewport frame must not take keyboard focus or reach assistive tech.
+      restoreInert = inertOutside(host);
+    }
 
     onMessage = (event) => {
       if (!event || event.origin !== targetOrigin) return;
@@ -1057,6 +1095,11 @@ function createLinkedDraftPreview({ host, config, t, param = "draft", getDraft, 
             }
           }
           onSubpathChange?.(currentHref, msg.path);
+        }
+        const title = previewTitle(msg.title);
+        if (title && typeof document !== "undefined") {
+          if (hostTitle === null) hostTitle = document.title;
+          document.title = title;
         }
         pushNow();
         if (inlineEnabled) postInline(true);
@@ -4496,16 +4539,56 @@ function warnSchema(config) {
   return problems;
 }
 
+const PILL_COLLAPSED_PREFIX = "kcms:pill-collapsed:";
+
+function readPillCollapsed(key) {
+  try {
+    return globalThis.sessionStorage?.getItem(PILL_COLLAPSED_PREFIX + key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writePillCollapsed(key, collapsed) {
+  try {
+    const ss = globalThis.sessionStorage;
+    if (!ss) return;
+    if (collapsed) ss.setItem(PILL_COLLAPSED_PREFIX + key, "1");
+    else ss.removeItem(PILL_COLLAPSED_PREFIX + key);
+  } catch {
+    // Private browsing: the choice lasts for this page only.
+  }
+}
+
+/**
+ * Appends pill to host with a hide button, plus a small edge tab that brings it back. The tab sits mid-height on the
+ * inline-end edge, clear of a site's top navbar and bottom call-to-action bar. The choice lasts for the tab session.
+ */
+function mountCollapsiblePill(host, pill, { t, chipLabel, storageKey }) {
+  const chip = h("button", { type: "button", class: "kcms-public-pill-chip", title: t("showBanner") }, h("span", { text: chipLabel }));
+  const hideBtn = btn(t("hideBanner"), () => setCollapsed(true, true), { icon: "close", iconOnly: true, variant: "quiet", class: "kcms-public-pill-close" });
+  chip.addEventListener("click", () => setCollapsed(false, true));
+  pill.append(hideBtn);
+  host.append(pill, chip);
+  function setCollapsed(collapsed, moveFocus) {
+    pill.hidden = collapsed;
+    chip.hidden = !collapsed;
+    writePillCollapsed(storageKey, collapsed);
+    if (moveFocus) (collapsed ? chip : hideBtn).focus();
+  }
+  setCollapsed(readPillCollapsed(storageKey), false);
+}
+
 function mountStandalonePreviewBanner(config, locale, t) {
   const host = h("div", { class: "kcms-root", dir: config.dir ?? dirOf(locale), lang: locale });
   const adminUrl = config.productionAdminUrl ? sanitizePreviewUrl(config.productionAdminUrl) ?? sanitizeUrl(config.productionAdminUrl) : null;
   const pill = h(
     "div",
     { class: "kcms-public-pill kcms-preview-mode-pill", role: "status" },
-    h("span", { text: t("previewModeBanner") }),
+    h("span", { class: "kcms-public-pill-text", text: t("previewModeBanner") }),
     adminUrl && h("a", { class: "kcms-public-pill-link", href: adminUrl, target: "_blank", rel: "noopener noreferrer", text: t("openLiveStudio") }),
   );
-  host.append(pill);
+  mountCollapsiblePill(host, pill, { t, chipLabel: t("previewModeChip"), storageKey: "preview" });
   document.body.append(host);
   return host;
 }
@@ -4530,9 +4613,8 @@ async function mountPublicDraftExperience(config, locale, t, draftId, param) {
     h("span", { class: "kcms-draft-badge", text: t("draftBadge") }),
     h("span", { class: "kcms-public-pill-text", text: notFound ? t("draftNotFound", { id: draftId }) : t("draftPreviewPill", { title: draft.title }) }),
     h("a", { class: "kcms-public-pill-link", href: draftUrl(null, undefined, param), text: t("viewLiveSite") }),
-    btn(t("close"), () => pill.remove(), { icon: "close", iconOnly: true, variant: "quiet", class: "kcms-public-pill-close" }),
   );
-  host.append(pill);
+  mountCollapsiblePill(host, pill, { t, chipLabel: t("draftBadge"), storageKey: `draft:${draftId}` });
   document.body.append(host);
 
   let linkedPreview = null;

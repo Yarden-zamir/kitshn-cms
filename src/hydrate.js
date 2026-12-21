@@ -1234,6 +1234,8 @@ export function connectPreviewReceiver(runtime, opts = {}) {
     path: win.location?.pathname ?? "/",
     schemaVersion,
   };
+  // Optional: the parent mirrors it into its own tab title. Parents that predate it ignore the extra field.
+  if (typeof doc?.title === "string" && doc.title.trim()) readyMsg.title = doc.title;
   let refOrigin = null;
   if (typeof doc?.referrer === "string" && doc.referrer) {
     refOrigin = sanitizeOrigin(doc.referrer);

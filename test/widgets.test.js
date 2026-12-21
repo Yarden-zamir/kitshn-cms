@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { dirOf, resolveLocale, STRINGS, translate } from "../src/i18n.js";
 import { applyCmsToDom } from "../src/hydrate.js";
-import { initSlideshow, lightboxEntry, parseYouTubeId, youTubeEmbedUrl, youTubeThumbnailUrl } from "../src/widgets.js";
+import { initLightbox, initSlideshow, lightboxEntry, parseYouTubeId, youTubeEmbedUrl, youTubeThumbnailUrl } from "../src/widgets.js";
 import { installTestDom } from "./helpers/interactive-dom.js";
 
 test("parseYouTubeId accepts ids and common URL shapes only", () => {
@@ -185,4 +185,31 @@ test("i18n: every English key has Hebrew and Arabic strings, placeholders fill, 
   assert.equal(dirOf("ar"), "rtl");
   assert.equal(dirOf("ar-EG"), "rtl");
   assert.equal(dirOf("en"), "ltr");
+});
+
+test("lightbox counter keeps an LTR count on RTL pages, so photo 1 of 4 reads 1 / 4", () => {
+  const env = installTestDom();
+  try {
+    env.doc.documentElement.setAttribute("dir", "rtl");
+    env.doc.documentElement.setAttribute("lang", "he");
+    const lb = initLightbox({ document: env.doc });
+    try {
+      lb.open([1, 2, 3, 4].map((n) => ({ src: `/p${n}.jpg`, caption: n === 1 ? "כיתוב" : "" })), 0);
+      const counter = env.doc.querySelector(".kcms-lb-counter");
+      const count = counter.querySelector(".kcms-lb-count");
+      assert.equal(count.tagName, "BDI");
+      assert.equal(count.getAttribute("dir"), "ltr");
+      assert.equal(count.textContent, "1 / 4");
+      assert.equal(env.doc.querySelector(".kcms-lb").getAttribute("dir"), "rtl");
+      assert.equal(env.doc.querySelector(".kcms-lb-caption-text").textContent, "כיתוב", "caption text sits in the tappable span");
+
+      lb.open([{ src: "/a.jpg", serial: "#12" }, { src: "/b.jpg", serial: "#13" }], 1);
+      assert.equal(counter.textContent, "#13 · 2 / 2");
+      assert.equal(counter.querySelector(".kcms-lb-serial").tagName, "BDI", "the serial is isolated from the count");
+    } finally {
+      lb.destroy();
+    }
+  } finally {
+    env.restore();
+  }
 });

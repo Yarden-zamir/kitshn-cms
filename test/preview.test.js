@@ -372,3 +372,19 @@ test("connectPreviewReceiver ignores ownOrigin referrer on subpage navigation an
     else delete globalThis.sessionStorage;
   }
 });
+
+test("connectPreviewReceiver sends the page title with kcms:preview-ready only when the page has one", () => {
+  const config = { previewMode: true, defaults: {}, trustedPreviewOrigins: ["https://prod.example.com"] };
+  const runtime = { config, store: {}, previewEmbedded: false, apply() {} };
+  const titled = createFakeWindow({ referrer: "https://prod.example.com/admin/", pathname: "/about/" });
+  titled.doc.title = "About · Studio";
+  const stopTitled = connectPreviewReceiver(runtime, { window: titled.win, document: titled.doc });
+  assert.equal(titled.posted[0].msg.title, "About · Studio");
+  stopTitled();
+
+  const untitled = createFakeWindow({ referrer: "https://prod.example.com/admin/" });
+  untitled.doc.title = "   ";
+  const stopUntitled = connectPreviewReceiver(runtime, { window: untitled.win, document: untitled.doc });
+  assert.equal("title" in untitled.posted[0].msg, false);
+  stopUntitled();
+});

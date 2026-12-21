@@ -11,7 +11,7 @@ A schema-driven CMS, live content hydrator, versioned drafts engine, owner inbox
 ## What a site gets
 
 - **Single authoritative source of truth (`SiteDO` + R2).** Store live site content in the `control`-only `cms` collection (`storage: { kind: "collection", collection: "cms" }`) and uploaded photos in R2 (`/_kitshn/uploads/<id>`). Set `authoritative: true` when `SiteDO` is the sole source of truth so Settings hides destructive "Reset to built-in default" controls while keeping JSON backup/restore.
-- **Versioned public drafts (`cms_drafts`).** Stage edits without touching the live site, share `/?draft=<slug>` with anyone (anonymous visitors see a clean draft pill; owners see the slim Draft Banner alongside the bottom floating toolbar), and promote atomically to live `cms` with `baseRevision` conflict protection. Drafts linked to a PR redesign `code.previewUrl` automatically mount the redesign host in a full-viewport iframe on `/?draft=<slug>` and stream edits — including cross-origin inline **Edit Page** — over `postMessage`.
+- **Versioned public drafts (`cms_drafts`).** Stage edits without touching the live site, share `/?draft=<slug>` with anyone (anonymous visitors see a clean draft pill they can tuck into a small edge tab; owners see the slim Draft Banner alongside the bottom floating toolbar), and promote atomically to live `cms` with `baseRevision` conflict protection. Drafts linked to a PR redesign `code.previewUrl` automatically mount the redesign host in a full-viewport iframe on `/?draft=<slug>` and stream edits — including cross-origin inline **Edit Page** — over `postMessage`.
 - **Clarified save workflow.** Editing live content offers **Publish Live** and **Save as New Draft…**. Editing an existing draft opens a 3-choice dialog: **Update draft**, **Save as a new draft…**, or **Publish draft to live site**.
 - **Agent draft submissions (`cms_submissions`).** External tools or agents propose section updates into `cms_submissions`; owners review and **Apply to Draft** or **Dismiss** in the Studio's Drafts tab.
 - **Trusted-editor cross-origin PR preview bridge.** Link a PR redesign preview URL (`code.previewUrl`) to a draft to preview it both on `/?draft=<slug>` and inside Studio's split-screen **Live Preview**. Edits and inline-edit selections cross the iframe boundary strictly over exact-origin `postMessage` (`trustedPreviewOrigins`, never `"*"`), rewriting `/_kitshn/uploads/...` to the production origin so uploaded photos render live in the redesigned layout.
@@ -162,7 +162,7 @@ await initCmsEditor(previewConfig);
 ```
 
 - **Standalone visit:** Shows a quiet banner linking back to `productionAdminUrl` and skips editing the preview card's empty `SiteDO`.
-- **Embedded in production Studio:** `connectPreviewReceiver` sends `{ type: "kcms:preview-ready", path, schemaVersion }` to the trusted origin and applies incoming `{ type: "kcms:preview-apply", data, baseOrigin }` messages live, rewriting relative `/_kitshn/uploads/...` URLs to `baseOrigin` so uploaded photos load directly from production R2.
+- **Embedded in production Studio:** `connectPreviewReceiver` sends `{ type: "kcms:preview-ready", path, schemaVersion, title? }` to the trusted origin (`title` is the page title when it has one; a `?draft=` host mirrors it into its tab title) and applies incoming `{ type: "kcms:preview-apply", data, baseOrigin }` messages live, rewriting relative `/_kitshn/uploads/...` URLs to `baseOrigin` so uploaded photos load directly from production R2.
 
 ## Attributes
 

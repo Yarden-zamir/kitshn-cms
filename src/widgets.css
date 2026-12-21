@@ -212,6 +212,15 @@ html.kcms-lb-open {
   opacity: 0.85;
 }
 
+.kcms-lb-count,
+.kcms-lb-serial {
+  unicode-bidi: isolate;
+}
+
+.kcms-lb-count {
+  direction: ltr;
+}
+
 .kcms-lb-btn {
   display: grid;
   place-items: center;
@@ -242,7 +251,7 @@ html.kcms-lb-open {
 
 .kcms-lb-nav {
   position: absolute;
-  z-index: 2;
+  z-index: 3;
   top: 50%;
   width: 52px;
   height: 52px;
@@ -274,6 +283,11 @@ html.kcms-lb-open {
   font-size: 15px;
   line-height: 1.5;
   text-align: center;
+  pointer-events: none;
+}
+
+.kcms-lb-caption-text {
+  pointer-events: auto;
 }
 
 @media (max-width: 640px) {

@@ -529,3 +529,94 @@ test("Inbox formats YYYY-MM-DD date-only strings without clock time and skips em
   assert.equal(card.querySelector(".kcms-items"), null, "empty itemsJson array does not render an empty table");
   ctrl.destroy();
 });
+
+const ANON = { signedIn: false, canView: true, canControl: false, level: "view" };
+
+test("anonymous ?draft= pill hides into an edge tab and comes back, so the live-site link is always reachable", async () => {
+  const { mem } = setupBrowserEnv("https://site.example/?draft=spring");
+  env.doc.body.append(env.doc.createElement("main"));
+  setKitshnSdk(createMockSdk({ me: ANON }));
+  await saveDraft(catalogConfig, { id: "spring", title: "Spring", sections: { home: { title: "Spring Draft" } } });
+
+  const ctrl = await initCmsEditor(catalogConfig);
+  const pill = env.doc.querySelector(".kcms-public-draft-pill");
+  const chip = env.doc.querySelector(".kcms-public-pill-chip");
+  assert.ok(pill && chip);
+  assert.equal(pill.hidden, false);
+  assert.equal(chip.hidden, true);
+  assert.ok(pill.querySelector(".kcms-public-pill-link"), "the pill links back to the live site");
+
+  pill.querySelector(".kcms-public-pill-close").click();
+  assert.equal(pill.hidden, true, "hiding keeps the pill in the page");
+  assert.equal(chip.hidden, false);
+  assert.equal(chip.textContent, "Draft");
+  assert.equal(env.doc.activeElement, chip, "focus moves to the tab that restores it");
+  assert.equal(mem.get("kcms:pill-collapsed:draft:spring"), "1");
+
+  chip.click();
+  assert.equal(pill.hidden, false);
+  assert.equal(chip.hidden, true);
+  assert.equal(mem.has("kcms:pill-collapsed:draft:spring"), false);
+  ctrl.destroy();
+});
+
+test("previewMode banner on a PR preview host can be hidden and restored, and stays hidden for the tab session", async () => {
+  const { mem } = setupBrowserEnv("https://pr-4.example.com/");
+  const config = { ...catalogConfig, locale: "he", previewMode: true, productionAdminUrl: "https://site.example/admin/" };
+  const first = await initCmsEditor(config);
+  const pill = env.doc.querySelector(".kcms-preview-mode-pill");
+  assert.ok(pill);
+  assert.equal(pill.querySelector(".kcms-public-pill-text").textContent, "תצוגת עיצוב · עריכת תוכן מתבצעת בסטודיו החי");
+  const hide = pill.querySelector(".kcms-public-pill-close");
+  assert.equal(hide.getAttribute("aria-label"), "הסתרת הבאנר");
+  hide.click();
+  assert.equal(pill.hidden, true);
+  assert.equal(env.doc.querySelector(".kcms-public-pill-chip").hidden, false);
+  first.destroy();
+
+  // The next page in the same tab starts collapsed.
+  assert.equal(mem.get("kcms:pill-collapsed:preview"), "1");
+  const second = await initCmsEditor(config);
+  assert.equal(env.doc.querySelector(".kcms-preview-mode-pill").hidden, true);
+  assert.equal(env.doc.querySelector(".kcms-public-pill-chip").hidden, false);
+  second.destroy();
+});
+
+test("linked draft preview: load clears the slow hint, the live page behind is inert, and the title follows the frame", async () => {
+  setupBrowserEnv("https://site.example/?draft=spring");
+  env.win.parent = env.win;
+  const doc = env.doc;
+  doc.title = "Live site";
+  const siteMain = doc.createElement("main");
+  const alreadyInert = doc.createElement("aside");
+  alreadyInert.setAttribute("inert", "");
+  doc.body.append(siteMain, alreadyInert);
+  setKitshnSdk(createMockSdk({ me: ANON }));
+  await saveDraft(catalogConfig, { id: "spring", title: "Spring", code: { previewUrl: "https://pr-4.example.com/" } });
+
+  const ctrl = await initCmsEditor(catalogConfig);
+  const frame = doc.querySelector(".kcms-draft-preview-frame");
+  assert.ok(frame, "the linked preview mounts");
+  const wrapHost = frame.closest(".kcms-root");
+  assert.equal(siteMain.hasAttribute("inert"), true, "Tab cannot reach the live page behind the frame");
+  assert.equal(wrapHost.hasAttribute("inert"), false, "the frame and pill stay reachable");
+
+  const hint = doc.querySelector(".kcms-preview-hint");
+  assert.equal(hint.textContent.includes("longer than usual to load"), true, "the hint never mentions sign-in");
+  hint.hidden = false;
+  frame.dispatchEvent({ type: "load", bubbles: false });
+  assert.equal(hint.hidden, true, "a loaded frame clears the slow hint without kcms:preview-ready");
+
+  const posted = [];
+  frame.contentWindow = { postMessage: (msg, origin) => posted.push([msg.type, origin]) };
+  env.win.dispatchEvent({ type: "message", origin: "https://pr-4.example.com", source: frame.contentWindow, data: { type: "kcms:preview-ready", path: "/about/", title: "About\n · Spring" } });
+  assert.equal(doc.title, "About · Spring");
+  assert.deepEqual(posted[0], ["kcms:preview-apply", "https://pr-4.example.com"]);
+  env.win.dispatchEvent({ type: "message", origin: "https://pr-4.example.com", source: frame.contentWindow, data: { type: "kcms:preview-ready", path: "/" } });
+  assert.equal(doc.title, "About · Spring", "an older preview build without a title leaves it alone");
+
+  ctrl.destroy();
+  assert.equal(siteMain.hasAttribute("inert"), false, "teardown restores the live page");
+  assert.equal(alreadyInert.hasAttribute("inert"), true, "teardown keeps inert the page set itself");
+  assert.equal(doc.title, "Live site");
+});

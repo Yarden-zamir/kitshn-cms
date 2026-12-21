@@ -260,6 +260,15 @@ export function initSlideshow(root, options = {}) {
 
 let lightboxApi = null;
 
+/** An isolated `<bdi>` run, so neighbouring text cannot reorder it. */
+function bidi(doc, text, dir) {
+  const el = doc.createElement("bdi");
+  el.className = dir === "ltr" ? "kcms-lb-count" : "kcms-lb-serial";
+  if (dir) el.setAttribute("dir", dir);
+  el.textContent = text;
+  return el;
+}
+
 /** The photo, caption and serial of one `[data-lightbox-item]`. */
 export function lightboxEntry(el) {
   const img = el.tagName === "IMG" ? el : el.querySelector("img");
@@ -322,8 +331,12 @@ export function initLightbox(options = {}) {
   top.append(counter, zoomBtn, closeBtn);
   const prevBtn = button(doc, "kcms-lb-btn kcms-lb-nav kcms-lb-prev", t("previous"), "prev");
   const nextBtn = button(doc, "kcms-lb-btn kcms-lb-nav kcms-lb-next", t("next"), "next");
+  // The caption box lets taps through (CSS); only its text takes them, so the arrows over its padding stay tappable.
   const caption = doc.createElement("div");
   caption.className = "kcms-lb-caption";
+  const captionText = doc.createElement("span");
+  captionText.className = "kcms-lb-caption-text";
+  caption.appendChild(captionText);
   lb.append(stage, top, prevBtn, nextBtn, caption);
   doc.body.appendChild(lb);
 
@@ -360,8 +373,12 @@ export function initLightbox(options = {}) {
     img.src = entry.src;
     img.alt = entry.alt || "";
     const multi = entries.length > 1;
-    counter.textContent = multi || entry.serial ? [entry.serial, multi ? t("counter", { index: index + 1, total: entries.length }) : ""].filter(Boolean).join(" · ") : "";
-    caption.textContent = entry.caption || "";
+    // Each part is its own bidi island and the count always reads LTR, so photo 1 of 4 shows "1 / 4" on RTL pages too.
+    const parts = [];
+    if (entry.serial) parts.push(bidi(doc, entry.serial, null));
+    if (multi) parts.push(bidi(doc, t("counter", { index: index + 1, total: entries.length }), "ltr"));
+    counter.replaceChildren(...parts.flatMap((part, i) => (i ? [" · ", part] : [part])));
+    captionText.textContent = entry.caption || "";
     caption.hidden = !entry.caption;
     prevBtn.hidden = !multi;
     nextBtn.hidden = !multi;

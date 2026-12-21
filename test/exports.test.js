@@ -94,3 +94,32 @@ test("widgets.css carries the lightbox scroll lock, so public pages without styl
   assert.match(strip("styles.css"), lock);
   assert.match(strip("widgets.css"), lock);
 });
+
+/** Declarations of every rule (top level or inside @media) whose selector list is exactly selector. */
+function cssRules(css, selector) {
+  const out = [];
+  const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const m of css.matchAll(new RegExp(`(?:^|[{}])\\s*${esc}\\s*\\{([^}]*)\\}`, "g"))) out.push(m[1]);
+  return out;
+}
+
+function prop(decls, name) {
+  const m = decls.match(new RegExp(`(?:^|;)\\s*${name}\\s*:\\s*([^;]+)`));
+  return m ? m[1].trim() : null;
+}
+
+test("lightbox arrows sit above the caption and the caption never takes their taps, in both stylesheets", () => {
+  for (const file of ["styles.css", "widgets.css"]) {
+    const css = readFileSync(join(src, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const zOf = (sel) => cssRules(css, sel).map((d) => prop(d, "z-index")).filter(Boolean).map(Number);
+    const nav = zOf(".kcms-lb-nav");
+    const caption = zOf(".kcms-lb-caption");
+    assert.ok(nav.length && caption.length, file);
+    assert.ok(Math.min(...nav) > Math.max(...caption), `${file}: .kcms-lb-nav z-index ${nav} must exceed .kcms-lb-caption ${caption}`);
+    const captionPe = cssRules(css, ".kcms-lb-caption").map((d) => prop(d, "pointer-events")).filter(Boolean);
+    assert.deepEqual(captionPe, ["none"], `${file}: .kcms-lb-caption lets taps through`);
+    assert.equal(prop(cssRules(css, ".kcms-lb-caption-text")[0] ?? "", "pointer-events"), "auto", `${file}: caption text stays selectable`);
+    assert.equal(prop(cssRules(css, ".kcms-lb-count")[0] ?? "", "direction"), "ltr", `${file}: count reads LTR`);
+    assert.match(css, /\.kcms-lb-count,\s*\.kcms-lb-serial\s*\{[^}]*unicode-bidi:\s*isolate/, `${file}: count and serial are isolated`);
+  }
+});
